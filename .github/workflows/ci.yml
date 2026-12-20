@@ -18,9 +18,8 @@ jobs:
 
       - name: Install MinGW and Wine
         run: |
-          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 wine
 
       - uses: Swatinem/rust-cache@v2
 
@@ -28,13 +27,13 @@ jobs:
         run: cargo clippy --target x86_64-pc-windows-gnu --profile fast --all-targets --locked -- -A clippy::all -D clippy::correctness
 
       - name: Tests (Windows build under Wine)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: wine
+          WINEARCH: win64
+          WINEDEBUG: fixme-all
         run: |
-          export WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all
-          wineboot -i || true
-          for exe in $(cargo test --target x86_64-pc-windows-gnu --profile fast --locked --no-run 2>&1 | grep -oE 'target/[^)]+\.exe'); do
-            echo "== $exe"
-            wine64 "$exe"
-          done
+          export WINEPREFIX="$RUNNER_TEMP/wine"
+          cargo test --target x86_64-pc-windows-gnu --profile fast --locked
 
       - name: Release build
         run: cargo build --target x86_64-pc-windows-gnu --release --bin MFRCS --locked
