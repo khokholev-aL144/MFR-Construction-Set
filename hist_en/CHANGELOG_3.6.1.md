@@ -1,0 +1,9 @@
+# MFR Construction Set 3.6.1 (13.12.2026)
+
+- Interior generator: the Create in Cell button is now always at the bottom of the window next to Close (it was easy to miss). When rooms do not fit the grid, the generator tries several placements and shrinks the rooms; the line under the map says how many of the requested rooms fit.
+- New styles: Dwemer ruins, Velothi tomb, five caves (mold, mud, lava, bone, ash), stronghold ruins, Redoran corridors, Nordic barrow and large Hlaalu: 17 in total. Dwemer, cave and other off-grid pieces are joined opening to opening: the editor finds the openings on the edges of every piece from its NIF and joins pieces at them, checking that they do not overlap. Openings left over are closed with the style's plugs or end pieces.
+- Levels: 1 to 10. Levels are joined with the style's stairs or ramps, or, when it has none, with a pair of load doors that already have their destinations. Buttons 1…N above the map show each level (only when there is more than one). Styles without stairs and doors keep the level field at 1; styles without room pieces have no Room mode.
+- The style list shows only styles whose pieces are in the loaded files (with the piece count); pieces from other masters merged into one file work too. Rare styles can take furnishing from related pieces (the decor_share key in MFRCS_interiors.ini; the caves share theirs). Rare lights are now taken into the furnishing as well.
+- The titles of the generator window and some other tool windows now follow the interface language (they used to stay in the language the window was opened in).
+- Number fields (generator, Preferences and forms) now show the text cursor instead of the resize arrows.
+- Globals window: the Type column is wider and no longer runs into Value, the right-hand column of buttons and fields has a gap from the list; the column and the field are now called Значение instead of Цена in Russian.

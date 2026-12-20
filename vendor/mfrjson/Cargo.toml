@@ -1,0 +1,38 @@
+[package]
+name = "mfrjson"
+version = "0.2.6"
+edition = "2021"
+
+[dependencies]
+tes3 = { path = "tes3", features = ["serde"] }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+bytes_io = { path = "tes3/libs/bytes_io" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[lib]
+name = "mfrjson"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mfrjson"
+path = "src/main.rs"
+
+[[bin]]
+name = "MFRJSON"
+path = "src/gui.rs"
+
+[target.'cfg(windows)'.dependencies.native-windows-gui]
+version = "1.0"
+default-features = false
+features = ["file-dialog", "progress-bar", "combobox", "textbox", "listbox", "timer", "embed-resource"]
+
+[build-dependencies]
+embed-resource = "3"

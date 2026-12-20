@@ -1,0 +1,70 @@
+[package]
+name = "mfrcs"
+version = "3.7.2"
+edition = "2021"
+
+[dependencies]
+mfrjson = { path = "vendor/mfrjson" }
+tes3 = { path = "vendor/mfrjson/tes3", features = ["serde"] }
+bytes_io = { path = "vendor/mfrjson/tes3/libs/bytes_io" }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+
+[lib]
+name = "mfrcs"
+path = "src/lib.rs"
+
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+strip = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[[bin]]
+name = "MFRCS"
+path = "src/gui.rs"
+
+[target.'cfg(windows)'.dependencies.arboard]
+version = "3"
+default-features = false
+
+[target.'cfg(windows)'.dependencies.glam]
+version = "0.27"
+
+[target.'cfg(windows)'.dependencies.eframe]
+version = "0.31"
+default-features = false
+features = ["glow", "default_fonts"]
+
+[target.'cfg(windows)'.dependencies.rfd]
+version = "0.15"
+default-features = false
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies.egui_extras]
+version = "0.31"
+default-features = false
+
+[target.'cfg(windows)'.dependencies.flate2]
+version = "1"
+
+[target.'cfg(windows)'.dependencies.image]
+version = "0.25"
+default-features = false
+features = ["tga", "dds", "ico", "bmp", "png"]
+
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
+egui = { path = "vendor/egui" }

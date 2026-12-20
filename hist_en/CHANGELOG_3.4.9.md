@@ -1,0 +1,6 @@
+# MFR Construction Set 3.4.9 (12.12.2026)
+
+- Master objects deleted by the active plugin can now be seen and restored. A toolbar button and View → Show deleted master objects show them in the Render Window as grey translucent ghosts where they stood in the master, and in Cell View as struck-through rows. A ghost can be selected but not moved or edited; Restore deleted object in the Render Window Q menu and Restore in the Cell View right-click menu remove the deletion from the active plugin, and Ctrl+Z deletes the object again.
+- New report File → Functions → Deleted Master Objects…: every master object the active plugin deletes, with cell, ID, master and number columns; the search starts with the Scan button. The Cell View cell right-click item Deleted objects of this cell… opens the report for that cell only. Rows can be shown in the Render Window, restored one by one, as a selection or all at once, and the list can be saved to TXT.
+- The report flags suspicious numbers: when a master was re-saved in TES CS without the reference index fix, a deletion can point to a number the master doesn't have, or to another object.
+- File and resource tools (ESP / ESM ↔ JSON, the converter, merging, resource searches and cleanup, object numbers and so on) moved from the File menu into the File → Functions submenu, so the menu is less crowded.

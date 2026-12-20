@@ -1,0 +1,5 @@
+# MFR Construction Set 3.5.0 (12.12.2026)
+
+- Transfer between plugins: Edit → Copy for another plugin now also copies the new records of the source plugin that the objects depend on, by chain: scripts and IDs named in their text, enchantments, inventory items, spells, leveled lists, sounds, globals, owners and keys. The Paste from another plugin window offers a choice: Only what already exists (objects whose records are all in the active plugin's masters or in the plugin itself are pasted, the rest are skipped with the reason in the log) or Copy new records too (missing records are added to the active plugin, existing ones are never overwritten). One Ctrl+Z undoes everything. The transfer limit was raised from 512 to 1024 objects.
+- Dialogue: reverting the last changed response of a topic to the master also removes the topic copy if it doesn't differ from the master, so the topic no longer shows as changed with no responses. A topic left empty by earlier reverts can be reverted from its right-click menu.
+- Menu items no longer end with an ellipsis.

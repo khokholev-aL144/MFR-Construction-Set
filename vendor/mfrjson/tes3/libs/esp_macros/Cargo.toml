@@ -1,0 +1,21 @@
+[package]
+name = "esp_macros"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "^1.0"
+syn = { version = "^2.0", features = [ "visit" ] }
+
+[features]
+default = []
+serde = []
+
+[lints]
+workspace = true
