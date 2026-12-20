@@ -6,7 +6,9 @@
 
 ## Русский
 
-**MFR Construction Set (MFRCS)** — редактор плагинов для The Elder Scrolls III: Morrowind, написанный с нуля на замену TES Construction Set. Создан для сборки **Morrowind [Fullrest Repack]**, но работает с любыми ESP и ESM. Поддерживает оригинальный движок и OpenMW.
+**MFR Construction Set (MFRCS)** — редактор плагинов для The Elder Scrolls III: Morrowind, написанный с нуля на замену TES Construction Set. Работает с файлами ESP и ESM для оригинального движка и OpenMW.
+
+**Сборка Morrowind [Fullrest Repack] не требуется.** Редактор поддерживает оригинальные английские мастер-файлы `Morrowind.esm`, `Tribunal.esm` и `Bloodmoon.esm`.
 
 ### Скачать
 
@@ -70,7 +72,9 @@ Morrowind и The Elder Scrolls — торговые марки ZeniMax Media Inc
 
 ## English
 
-**MFR Construction Set (MFRCS)** is a plugin editor for The Elder Scrolls III: Morrowind, written from scratch as a replacement for the TES Construction Set. It was built for **Morrowind [Fullrest Repack]** but works with any ESP and ESM. Both the original engine and OpenMW are supported.
+**MFR Construction Set (MFRCS)** is a plugin editor for The Elder Scrolls III: Morrowind, written from scratch as a replacement for the TES Construction Set. It edits ESP and ESM files for both the original engine and OpenMW.
+
+**Morrowind [Fullrest Repack] is not required.** The editor supports the original English master files `Morrowind.esm`, `Tribunal.esm` and `Bloodmoon.esm`.
 
 ### Download
 
