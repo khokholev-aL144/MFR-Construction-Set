@@ -26,11 +26,11 @@
 - **Генератор интерьера (beta).** Собирает комнату или подземелье из модульных деталей одного из 19 стилей игры (двемерские руины, пещеры, родовые гробницы, крепости и другие), с обстановкой, существами и несколькими уровнями.
 - **Ресурсы.** Поиск лишних и дублирующихся ресурсов, отсутствующих текстур, правка путей текстур в NIF, перезагрузка ресурсов без перезапуска.
 
-Подробное руководство встроено в редактор («Справка → Руководство пользователя»), его текст лежит в [`USER_GUIDE_ru.txt`](USER_GUIDE_ru.txt).
+Подробное руководство встроено в редактор («Справка → Руководство пользователя»), его можно [читать на GitHub](USER_GUIDE_ru.md).
 
 ### Версии
 
-Текущая версия — **3.7.2** (16.12.2026). Полная история изменений с версии 0.1.0 — в [`CHANGELOG.txt`](CHANGELOG.txt) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
+Текущая версия — **3.7.2** (16.12.2026). Полная история изменений с версии 0.1.0 — в [CHANGELOG.md](CHANGELOG.md) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
 
 ### Сборка из исходников
 
@@ -47,7 +47,7 @@ cargo build --target x86_64-pc-windows-gnu --release --bin MFRCS --locked
 
 Готовый файл: `target/x86_64-pc-windows-gnu/release/MFRCS.exe`.
 
-После изменения файлов в `hist/` выполни `python tools/gen_hist.py`, чтобы обновить встроенную историю версий.
+Для новой версии добавь заметки в `hist/CHANGELOG_X.Y.Z.md` и `hist_en/CHANGELOG_X.Y.Z.md`. GitHub Actions обновит обе истории при отправке в `main`. Перед локальной сборкой выполни `python tools/gen_hist.py`.
 
 ### Как предложить изменения
 
@@ -92,11 +92,11 @@ Get `MFRCS.exe` from [Releases](../../releases). No installation needed: put the
 - **Interior Generator (beta).** Builds a room or a dungeon from the modular pieces of one of 19 game styles (Dwemer ruins, caves, ancestral tombs, strongholds and more), with furnishing, creatures and several levels.
 - **Resources.** Find unused and duplicate resources and missing textures, edit texture paths in NIF files, reload resources without restarting.
 
-The full user guide is built into the editor (Help → User Guide); its text is in [`USER_GUIDE_en.txt`](USER_GUIDE_en.txt).
+The full user guide is built into the editor (Help → User Guide); [read it on GitHub](USER_GUIDE_en.md).
 
 ### Versions
 
-Current version: **3.7.2** (2026-12-16). The full history since 0.1.0 is in [`CHANGELOG_en.txt`](CHANGELOG_en.txt) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
+Current version: **3.7.2** (2026-12-16). The full history since 0.1.0 is in [CHANGELOG_en.md](CHANGELOG_en.md) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
 
 ### Building from source
 
@@ -113,7 +113,7 @@ cargo build --target x86_64-pc-windows-gnu --release --bin MFRCS --locked
 
 Output: `target/x86_64-pc-windows-gnu/release/MFRCS.exe`.
 
-After editing files in `hist_en/` or `hist/`, run `python tools/gen_hist.py` to regenerate the built-in version history.
+For each version, add notes to `hist/CHANGELOG_X.Y.Z.md` and `hist_en/CHANGELOG_X.Y.Z.md`. GitHub Actions updates both changelogs on pushes to `main`. Run `python tools/gen_hist.py` before building locally.
 
 ### Contributing
 

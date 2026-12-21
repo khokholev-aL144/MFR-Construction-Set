@@ -3002,7 +3002,7 @@ impl App {
 }
 
 fn user_guide(ui: &mut egui::Ui, page: &mut usize) -> bool {
-    let guide = if super::i18n::is_ru() { include_str!("../../USER_GUIDE_ru.txt") } else { include_str!("../../USER_GUIDE_en.txt") };
+    let guide = if super::i18n::is_ru() { include_str!("../../USER_GUIDE_ru.md") } else { include_str!("../../USER_GUIDE_en.md") };
     let sections: Vec<_> = guide.split("\n# ").map(|s| s.trim_start_matches("# ").split_once('\n').unwrap_or((s, ""))).collect();
     *page = (*page).min(sections.len().saturating_sub(1));
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
@@ -3954,7 +3954,7 @@ impl App {
             let sep = self.st.sep_windows;
             let mut o = true;
             top_win(ctx, sep, "about", tl("About"), centered_help_window(ctx, tl("About"), "about_centered").collapsible(false).default_width(560.0), 560.0, None, Some(&mut o), |ui| {
-                let history = if super::i18n::is_ru() { include_str!("../../CHANGELOG.txt") } else { include_str!("../../CHANGELOG_en.txt") };
+                let history = if super::i18n::is_ru() { include_str!("../../CHANGELOG.md") } else { include_str!("../../CHANGELOG_en.md") };
                 if let Some(title) = history.lines().next().and_then(|line| line.strip_prefix("# ")) {
                     ui.heading(title);
                 } else {
@@ -3976,7 +3976,7 @@ impl App {
         if self.show_hist {
             let sep = self.st.sep_windows;
             top_win(ctx, sep, "hist", tl("Version history"), centered_help_window(ctx, tl("Version history"), "history_centered").order(egui::Order::Foreground).default_size([760.0, 560.0]).resizable(true), 760.0, Some(egui::vec2(780.0, 600.0)), Some(&mut self.show_hist), |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| { ui.label(RichText::new(if super::i18n::is_ru() { include_str!("../../CHANGELOG.txt") } else { include_str!("../../CHANGELOG_en.txt") }).monospace()); });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| { ui.label(RichText::new(if super::i18n::is_ru() { include_str!("../../CHANGELOG.md") } else { include_str!("../../CHANGELOG_en.md") }).monospace()); });
             });
         }
         if self.show_launch {
