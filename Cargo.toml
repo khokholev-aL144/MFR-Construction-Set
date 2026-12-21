@@ -1,6 +1,6 @@
 [package]
 name = "mfrcs"
-version = "3.7.2"
+version = "3.7.4"
 edition = "2021"
 
 [dependencies]

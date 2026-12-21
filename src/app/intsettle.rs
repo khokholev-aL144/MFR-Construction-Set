@@ -146,7 +146,8 @@ pub fn hold_of(id: &str, tag: &[u8; 4], g: Option<&Geom>) -> Hold {
         b"CREA" | b"NPC_" | b"LEVC" => Hold::Actor,
         b"CONT" => Hold::Drop,
         // кости и черепа лежат, кучи пепла (плоский диск) — на полу: в воздухе опускаются
-        b"STAT" if id.contains("bone") || id.contains("ashpit") => Hold::Drop,
+        // скамейки для молитвы тоже стоят на полу, а не висят на стене
+        b"STAT" if id.contains("bone") || id.contains("ashpit") || id.contains("stool") => Hold::Drop,
         b"STAT" | b"ACTI" => {
             let big = g.is_some_and(|g| g.max[0] - g.min[0] >= 40.0 && g.max[1] - g.min[1] >= 40.0 && g.max[2] - g.min[2] >= 24.0);
             if big { Hold::Drop } else { Hold::Hang }
@@ -157,7 +158,7 @@ pub fn hold_of(id: &str, tag: &[u8; 4], g: Option<&Geom>) -> Hold {
 
 /// итог проверки обстановки
 #[derive(Default, Debug)]
-pub struct Settled { pub floating: Vec<String>, pub overlap: Vec<String>, pub rugs: Vec<String>, pub dropped: Vec<String>, pub outside: Vec<String>, pub in_wall: Vec<String> }
+pub struct Settled { pub floating: Vec<String>, pub overlap: Vec<String>, pub rugs: Vec<String>, pub dropped: Vec<String>, pub outside: Vec<String>, pub in_wall: Vec<String>, pub laid: Vec<String> }
 
 impl Settled {
     pub fn removed(&self) -> usize { self.floating.len() + self.overlap.len() + self.rugs.len() + self.outside.len() + self.in_wall.len() }
@@ -196,7 +197,7 @@ pub fn settle_kit(places: &mut Vec<Place>, model: &dyn Fn(&str) -> Option<Geom>,
         let mut k = 0;
         places.retain(|p| { let keep = !bad[k]; k += 1; if !keep { res.floating.push(p.id.clone()); } keep });
     }
-    let to_wall = |id: &str| kit.and_then(|k| k.to_wall.iter().find(|(ids, _)| ids.iter().any(|x| pat_match(x, id)))).map(|w| w.1);
+    let to_wall = |id: &str| kit.and_then(|k| k.to_wall.iter().find(|(ids, _, _)| ids.iter().any(|x| pat_match(x, id)))).map(|w| (w.1, w.2));
     let base = |g: u32| g & !TOP;
     let mut cache: HashMap<String, Option<Geom>> = HashMap::new();
     let mut get = |id: &str| -> Option<Geom> { cache.entry(id.to_string()).or_insert_with(|| model(id).filter(|g| !g.is_empty())).clone() };
@@ -301,13 +302,15 @@ pub fn settle_kit(places: &mut Vec<Place>, model: &dyn Fn(&str) -> Option<Geom>,
         if !ok {
             if std::env::var_os("MFRCS_SETTLE_DBG").is_some() {
                 let wide = sup(p5[0].0, p5[0].1, lo[2] - 64.0, hi[2], decor);
-                eprintln!("висит {id} {h:?} lo {:.0} h {:.0} размер {:.0}x{:.0}; опора рядом {:?}; касается {}", lo[2], height, hi[0] - lo[0], hi[1] - lo[1], wide.map(|z| (z - lo[2]).round()), world.touches(lo, hi) || decor.touches(lo, hi));
+                eprintln!("висит {id} {h:?} at {:.0},{:.0} lo {:.0} h {:.0} размер {:.0}x{:.0}; опора рядом {:?}; касается {}", places[i].pos[0], places[i].pos[1], lo[2], height, hi[0] - lo[0], hi[1] - lo[1], wide.map(|z| (z - lo[2]).round()), world.touches(lo, hi) || decor.touches(lo, hi));
             }
             drop[i] = true; res.floating.push(id); continue;
         }
         // лежащее на полу (кости, сундуки) не парит: низ модели по вершинам опускается на пол, кости чуть
         // утапливаются в него
-        if ok && h == Hold::Drop && !sunk() && !id.contains("ashpit") && !id.contains("rock_") && !id.contains("minercave_grill") {
+        // то же для мелочи на опоре (книги, свитки, ингредиенты на алтаре): модель в сборке бывает другой, чем
+        // в игре, и снимок оставлял её на несколько единиц над поверхностью
+        if ok && (h == Hold::Drop || h == Hold::Stand) && !sunk() && !id.contains("ashpit") && !id.contains("rock_") && !id.contains("minercave_grill") {
             if let Some(g) = get(&id) {
                 let low = mesh_low(&g, places[i].pos, places[i].rot, places[i].sc);
                 let fl = p5.iter().filter_map(|&(x, y)| sup(x, y, lo[2] - 10.0, low + 1.0, decor)).fold(None, |a: Option<f32>, z| Some(a.map_or(z, |a| a.max(z))));
@@ -356,19 +359,32 @@ pub fn settle_kit(places: &mut Vec<Place>, model: &dyn Fn(&str) -> Option<Geom>,
             }
         }
         // `to_wall`: светильник (жаровня) у стены, а не в шаге от неё — придвигается, пока не коснётся стены
-        if let Some(maxd) = to_wall(&id) {
-            let band = |d: [f32; 2]| ([lo[0] + d[0], lo[1] + d[1], lo[2] + 4.0], [hi[0] + d[0], hi[1] + d[1], hi[2]]);
-            let (a, b) = band([0.0; 2]);
-            if !world.touches(a, b) {
+        if let Some((maxd, part)) = to_wall(&id) {
+            let z0 = lo[2] + (height * part).max(4.0);
+            let band = |d: [f32; 2]| ([lo[0] + d[0], lo[1] + d[1], z0], [hi[0] + d[0], hi[1] + d[1], hi[2]]);
+            // с долей высоты — по точкам самой модели выше неё: габарит повёрнутого скелета касается стены углом,
+            // когда спина ещё далеко
+            let pts: Vec<V3> = if part > 0.0 {
+                get(&id).map(|g| {
+                    let m = obj_matrix(places[i].pos, places[i].rot, places[i].sc);
+                    let v: Vec<V3> = g.tris.iter().flatten().map(|p| xform_point(&m, *p)).filter(|p| p[2] >= z0).collect();
+                    let stride = (v.len() / 64).max(1);
+                    v.into_iter().step_by(stride).collect()
+                }).unwrap_or_default()
+            } else { vec![] };
+            let hit = |d: [f32; 2]| if pts.is_empty() { let (a, b) = band(d); world.touches(a, b) } else {
+                pts.iter().any(|p| world.touches([p[0] + d[0] - 3.0, p[1] + d[1] - 3.0, p[2] - 3.0], [p[0] + d[0] + 3.0, p[1] + d[1] + 3.0, p[2] + 3.0]))
+            };
+            if !hit([0.0; 2]) {
                 let mut best: Option<(usize, [f32; 2])> = None;
                 for k in 0..8 {
                     let ang = k as f32 * std::f32::consts::FRAC_PI_4;
                     for step in 1..=(maxd / 4.0) as usize {
                         let d = [ang.cos() * step as f32 * 4.0, ang.sin() * step as f32 * 4.0];
-                        let (a, b) = band(d);
-                        if world.touches(a, b) { if best.is_none_or(|x| step < x.0) { best = Some((step, d)); } break; }
+                        if hit(d) { if best.is_none_or(|x| step < x.0) { best = Some((step, d)); } break; }
                     }
                 }
+                if std::env::var_os("MFRCS_SETTLE_DBG").is_some() { eprintln!("к стене {id} at {:.0},{:.0}: {best:?}", places[i].pos[0], places[i].pos[1]); }
                 if let Some((step, d)) = best.filter(|b| b.0 >= 2) {
                     let f = (step - 1) as f32 / step as f32;
                     let d = [d[0] * f, d[1] * f];
@@ -378,7 +394,7 @@ pub fn settle_kit(places: &mut Vec<Place>, model: &dyn Fn(&str) -> Option<Geom>,
                         places[i].pos[0] += d[0];
                         places[i].pos[1] += d[1];
                         lo[0] += d[0]; hi[0] += d[0]; lo[1] += d[1]; hi[1] += d[1];
-                    }
+                    } else if std::env::var_os("MFRCS_SETTLE_DBG").is_some() { eprintln!("к стене {id}: мешает обстановка или нет пола"); }
                 }
             }
         }
@@ -420,6 +436,29 @@ pub fn settle_kit(places: &mut Vec<Place>, model: &dyn Fn(&str) -> Option<Geom>,
             decor_g.entry(base(grp)).or_default().add_placed(&g, places[i].pos, places[i].rot, places[i].sc);
         }
         boxes.push((lo, hi, grp, flat, h == Hold::Drop));
+    }
+    // поза «прислонён» (щит у стены или алтаря, опрокинутая скамейка у урны): опора ищется среди того, что осталось
+    // после проверки — вещь, убранная ею, опорой не считается. Без опоры предмет ложится плашмя на тот же уровень.
+    let kept: Vec<(usize, V3, V3)> = (0..places.len()).filter(|&j| !drop[j] && places[j].kind == PlaceKind::Decor)
+        .filter_map(|j| get(&places[j].id).map(|g| { let (l, u) = world_box(&g, places[j].pos, places[j].rot, places[j].sc); (j, l, u) })).collect();
+    let snap = |a: f32| (a / std::f32::consts::PI).round() * std::f32::consts::PI;
+    for &(i, lo, hi) in &kept {
+        let id = places[i].id.clone();
+        if !matches!(hold(&id), Hold::Stand | Hold::Drop) { continue; }
+        let r = places[i].rot;
+        let flat_rot = [snap(r[0]), snap(r[1]), r[2]];
+        if (flat_rot[0] - r[0]).abs() < 0.05 && (flat_rot[1] - r[1]).abs() < 0.05 { continue; }
+        let Some(g) = get(&id) else { continue };
+        let (fl, fh) = world_box(&g, places[i].pos, flat_rot, places[i].sc);
+        // лежащая бутылка ниже стоящей — это не опора-поза; прислонённый щит заметно выше лежащего
+        if hi[2] - lo[2] < fh[2] - fl[2] + 6.0 { continue; }
+        let (a, b) = ([lo[0] - 4.0, lo[1] - 4.0, lo[2] + (hi[2] - lo[2]) * 0.5], [hi[0] + 4.0, hi[1] + 4.0, hi[2] + 4.0]);
+        let leans = world.touches(a, b) || kept.iter().any(|(j, l, u)| *j != i && u[2] - l[2] >= 16.0 && l[0] < b[0] && u[0] > a[0] && l[1] < b[1] && u[1] > a[1] && l[2] < b[2] && u[2] > a[2]);
+        if std::env::var_os("MFRCS_SETTLE_DBG").is_some() { eprintln!("наклон {id} at {:.0},{:.0}: опора {leans}", places[i].pos[0], places[i].pos[1]); }
+        if leans { continue; }
+        places[i].rot = flat_rot;
+        places[i].pos[2] -= fl[2] - lo[2];
+        res.laid.push(id);
     }
     let mut k = 0;
     places.retain(|_| { let keep = !drop[k]; k += 1; keep });
@@ -467,5 +506,27 @@ mod tests {
         assert_eq!(r.rugs.len(), 1);
         assert_eq!(v.len(), 5);
         assert!(v.iter().any(|p| p.id == "chest" && p.pos[2].abs() < 0.01));
+    }
+
+    #[test]
+    fn leaning_shield_without_support_is_laid_flat() {
+        let model = |id: &str| -> Option<Geom> { Some(match id {
+            "floor" => bx([-256.0, -256.0, -8.0], [256.0, 256.0, 0.0]),
+            "wall" => bx([40.0, -256.0, 0.0], [56.0, 256.0, 256.0]),
+            "shield" => bx([-20.0, -20.0, -2.0], [20.0, 20.0, 2.0]),
+            _ => return None,
+        }) };
+        let hold = |_: &str| Hold::Stand;
+        let lean = |pos: V3, grp: u32| { let mut p = pl("shield", pos, PlaceKind::Decor, grp); p.rot = [0.0, 1.3, 0.0]; p };
+        let (a, b) = (lean([34.0, 0.0, 20.0], 1), lean([-150.0, 0.0, 20.0], 2));
+        let mut v = vec![pl("floor", [0.0; 3], PlaceKind::Piece, 0), pl("wall", [0.0; 3], PlaceKind::Piece, 0), a, b];
+        let r = settle(&mut v, &model, &hold);
+        // у стены остаётся прислонённым, посреди пола — ложится плашмя на пол
+        assert_eq!(r.laid, vec!["shield".to_string()]);
+        let by_x = |x: f32| v.iter().find(|p| p.id == "shield" && (p.pos[0] - x).abs() < 1.0).unwrap().clone();
+        assert!(by_x(34.0).rot[1] > 1.0);
+        let flat = by_x(-150.0);
+        assert_eq!(flat.rot, [0.0; 3]);
+        assert!((flat.pos[2] - 2.0).abs() < 0.5, "{:?}", flat.pos);
     }
 }

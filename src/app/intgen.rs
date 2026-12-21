@@ -1157,7 +1157,7 @@ mod tests {
         };
         let summary = |s: &super::super::intsettle::Settled| -> String {
             let top = |v: &Vec<String>| { let mut m: HashMap<&str, usize> = HashMap::new(); for x in v { *m.entry(x).or_default() += 1; } let mut l: Vec<_> = m.into_iter().collect(); l.sort_by(|a, b| b.1.cmp(&a.1)); l.iter().take(6).map(|(k, n)| format!("{k}×{n}")).collect::<Vec<_>>().join(", ") };
-            format!("висят {} [{}]; наложены {} [{}]; ковры {}; опущено на пол {}; снаружи {} [{}]; в стене {} [{}]", s.floating.len(), top(&s.floating), s.overlap.len(), top(&s.overlap), s.rugs.len(), s.dropped.len(), s.outside.len(), top(&s.outside), s.in_wall.len(), top(&s.in_wall))
+            format!("висят {} [{}]; наложены {} [{}]; ковры {}; опущено на пол {}; плашмя {:?}; снаружи {} [{}]; в стене {} [{}]", s.floating.len(), top(&s.floating), s.overlap.len(), top(&s.overlap), s.rugs.len(), s.dropped.len(), s.laid, s.outside.len(), top(&s.outside), s.in_wall.len(), top(&s.in_wall))
         };
         if esp.is_some() {
             let fi = 1;
@@ -1173,7 +1173,7 @@ mod tests {
                 let (kit, d) = (&kits[k], &datas[k]);
                 let fixed = |id: &str| kit.wants(id) || kit.jamb.as_ref().is_some_and(|j| j.0 == id) || kit.door.as_ref().is_some_and(|j| j.0 == id) || kit.plug.iter().any(|p| p.0 == id) || kit.with.iter().any(|w| w.1.iter().any(|x| x == id));
                 let mut places: Vec<Place> = items.iter().enumerate().map(|(n, i)| Place { id: i.0.clone(), pos: i.1, rot: i.2, sc: i.3, kind: if fixed(&i.0) { PlaceKind::Piece } else { PlaceKind::Decor }, dest: None, grp: n as u32 + 1 }).collect();
-                let s = settle(&mut places, &|id: &str| d.models.get(id).cloned(), &|id: &str| d.hold(id));
+                let s = settle_kit(&mut places, &|id: &str| d.models.get(id).cloned(), &|id: &str| d.hold(id), Some(kit));
                 let nomodel: Vec<&str> = items.iter().filter(|i| !fixed(&i.0) && !d.models.contains_key(&i.0)).map(|i| i.0.as_str()).collect();
                 report += &format!("ячейка {name} ({}): объектов {} (без модели {}: {:?}); {}", kit.key, items.len(), nomodel.len(), &nomodel[..nomodel.len().min(5)], summary(&s));
                 if kit.free {
@@ -1204,6 +1204,14 @@ mod tests {
                         Plan::Free(f) => { let mut v = free_build(f, &dd.free, kit, [0.0; 3]); v.extend(decorate_spots_kit(&free_spots(f, &dd.free, [0.0; 3]), dd.decor_of(th), &w.decor, w.p.seed, &kit)); v.extend(free_scatter(f, &dd.free, kit, [0.0; 3], w.decor.density, w.p.seed)); v }
                     };
                     let before = raw.iter().filter(|p| p.kind == PlaceKind::Decor).count();
+                    // комнаты без обстановки (свет, существа и звуки не в счёт)
+                    let empty_rooms = |raw: &[Place]| -> (usize, usize, Vec<String>) {
+                        let rooms: Vec<(V3, V3, &str)> = raw.iter().filter(|p| p.kind == PlaceKind::Piece && p.id.contains("room") && !kit.with.iter().any(|w| w.1.contains(&p.id))).filter_map(|p| dd.models.get(&p.id).map(|g| { let (a, b) = world_box(g, p.pos, p.rot, p.sc); (a, b, p.id.as_str()) })).collect();
+                        let real: Vec<V3> = raw.iter().filter(|p| p.kind == PlaceKind::Decor && dd.hold(&p.id) != Hold::Actor && !p.id.starts_with("light_") && !p.id.starts_with("sound_")).map(|p| p.pos).collect();
+                        let empty: Vec<String> = rooms.iter().filter(|(a, b, _)| !real.iter().any(|p| (0..2).all(|k| p[k] >= a[k] && p[k] <= b[k]) && p[2] >= a[2] - 16.0 && p[2] <= b[2])).map(|r| r.2.to_string()).collect();
+                        (empty.len(), rooms.len(), empty)
+                    };
+                    let empty0 = empty_rooms(&raw).0;
                     let nomodel = raw.iter().filter(|p| p.kind == PlaceKind::Decor && dd.hold(&p.id) != Hold::Actor && !dd.models.get(&p.id).is_some_and(|g| !g.is_empty())).count();
                     if nomodel > 0 { report += &format!("[{}] без модели {nomodel}\n", kit.key); }
                     let s = settle(&mut raw, &|id: &str| dd.models.get(id).cloned(), &|id: &str| dd.hold(id));
@@ -1220,6 +1228,9 @@ mod tests {
                         let exits = f.alive().filter(|(_, p)| kit.start.iter().any(|s| pat_match(s, &dd.free[p.piece].id))).count();
                         report += &format!("; стыков не как в игре {bad} из {all}; выходов {exits}");
                     }
+                    // комнаты без обстановки после проверки (свет, существа и звуки не в счёт)
+                    let er = empty_rooms(&raw);
+                    report += &format!("; пустых комнат {} из {} (до проверки {}) {:?}", er.0, er.1, empty0, er.2);
                     report += "\n";
                     // три уровня: детали разных уровней не должны врезаться друг в друга
                     if th == 0 {

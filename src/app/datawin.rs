@@ -428,7 +428,12 @@ impl App {
                     let tc = if dw.sel.contains(&i) { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
                     let cb = Rect::from_center_size(Pos2::new(rc.min.x + row_h * 0.6, rc.center().y), Vec2::splat(row_h * 0.55));
                     check_box(ui, cb, e.load, e.active);
-                    ui.painter().text(Pos2::new(rc.min.x + row_h * 1.1, rc.center().y), Align2::LEFT_CENTER, &e.name, fnt.clone(), tc);
+                    // длинное имя обрезается многоточием перед столбцом Status (целиком оно в подсказке)
+                    let nx = rc.min.x + row_h * 1.1;
+                    let mut job = egui::text::LayoutJob::single_section(e.name.clone(), egui::TextFormat::simple(fnt.clone(), tc));
+                    job.wrap = egui::text::TextWrapping::truncate_at_width((sx - 8.0 - nx).max(10.0));
+                    let gal = ui.fonts(|f| f.layout_job(job));
+                    ui.painter().galley(Pos2::new(nx, rc.center().y - gal.size().y / 2.0), gal, tc);
                     let st = if e.active { tl("Active File") } else if e.esm { tl("Master File") } else { tl("Plugin File") };
                     ui.painter().text(Pos2::new(sx + 8.0, rc.center().y), Align2::LEFT_CENTER, st, fnt.clone(), tc);
                     if resp.clicked() {

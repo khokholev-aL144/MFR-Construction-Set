@@ -30,7 +30,7 @@
 
 ### Версии
 
-Текущая версия — **3.7.2** (16.12.2026). Полная история изменений с версии 0.1.0 — в [CHANGELOG.md](CHANGELOG.md) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
+Текущая версия — **3.7.4** (21.12.2026). Полная история изменений с версии 0.1.0 — в [CHANGELOG.md](CHANGELOG.md) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
 
 ### Сборка из исходников
 
@@ -96,7 +96,7 @@ The full user guide is built into the editor (Help → User Guide); [read it on 
 
 ### Versions
 
-Current version: **3.7.2** (2026-12-16). The full history since 0.1.0 is in [CHANGELOG_en.md](CHANGELOG_en.md) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
+Current version: **3.7.4** (2026-12-21). The full history since 0.1.0 is in [CHANGELOG_en.md](CHANGELOG_en.md) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
 
 ### Building from source
 

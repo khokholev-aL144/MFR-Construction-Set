@@ -190,11 +190,75 @@ impl App {
     pub fn ref_commit(&mut self, tag: &[u8; 4], rd: &RefEd) {
         if rv_same(&rd.rv, &rd.orig) { return; }
         if let Some(mk) = &rd.marker { self.marker_commit(mk, &rd.rv); return; }
-        let patch = patch_from_rv(tag, &rd.item, &rd.rv, &rd.orig);
+        let mut patch = patch_from_rv(tag, &rd.item, &rd.rv, &rd.orig);
+        // новое назначение двери: стрелку ставим у двери, ведущей обратно, а не в начало координат ячейки
+        let new_cell = patch.get("destination").and_then(|d| d.get("cell")).and_then(|c| c.as_str()).map(|s| s.to_lowercase()).unwrap_or_default();
+        let old_cell = rd.item.get("destination").filter(|d| !d.is_null()).map(|d| d.get("cell").and_then(|c| c.as_str()).unwrap_or("").to_lowercase());
+        if !new_cell.is_empty() && old_cell.as_deref() != Some(new_cell.as_str()) {
+            let tr = rd.item.get("translation").and_then(|t| t.as_array());
+            let g = |i: usize| tr.and_then(|t| t.get(i)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            if let Some((t, r, back)) = self.door_dest_guess(&CellKey::Int(new_cell), &rd.cell, [g(0), g(1), g(2)]) {
+                patch["destination"]["translation"] = json!([nj(t[0] as f64), nj(t[1] as f64), nj(t[2] as f64)]);
+                patch["destination"]["rotation"] = json!([0.0, 0.0, nj(r as f64)]);
+                self.status = match (back, super::i18n::is_ru()) {
+                    (true, true) => "Стрелка DoorMarker поставлена у двери, ведущей обратно".to_string(),
+                    (true, false) => "DoorMarker placed by the door that leads back".to_string(),
+                    (false, true) => "Стрелка DoorMarker поставлена у объектов в середине ячейки".to_string(),
+                    (false, false) => "DoorMarker placed by the objects in the middle of the cell".to_string(),
+                };
+            }
+        }
         let mut sa = None;
         self.r3_commit_keep(vec![EOp::Item(rd.src.clone(), rd.cell.clone(), rd.item.clone(), patch)], &mut sa);
         self.r3.sel_after = sa;
         self.r3.reload = true;
+    }
+
+    /// Куда поставить стрелку DoorMarker новой двери-перехода в ячейку target. Если там есть дверь, ведущая
+    /// обратно (её назначение в ячейке from, ближе всех к нашей двери), стрелка встаёт в 96 ед. от неё в сторону
+    /// середины ячейки и смотрит туда же. Иначе берётся объект, ближайший к середине всех объектов ячейки.
+    /// Возвращает (положение, поворот вокруг Z, нашлась ли дверь обратно).
+    pub fn door_dest_guess(&self, target: &CellKey, from: &CellKey, door_pos: [f32; 3]) -> Option<([f32; 3], f32, bool)> {
+        let f3 = |v: Option<&Value>| -> Option<[f32; 3]> {
+            let a = v?.as_array()?;
+            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32])
+        };
+        // объекты ячейки из всех файлов (последний файл побеждает по ключу владелец + номер)
+        let mut refs: HashMap<(String, u64), ([f32; 3], Option<(String, [f32; 3])>)> = HashMap::new();
+        for f in &self.files {
+            for (ri, rec) in f.recs.iter().enumerate().skip(1) {
+                if &rec.tag != b"CELL" || rec.hidden || rec_cell_key(f, ri).as_ref() != Some(target) { continue; }
+                let Ok(v) = f.record_json(ri) else { continue };
+                for r in v.get("references").and_then(|x| x.as_array()).into_iter().flatten() {
+                    let key = (r.get("mast_index").map(|x| x.to_string()).unwrap_or_default(), r.get("refr_index").and_then(|x| x.as_u64()).unwrap_or(0));
+                    if r.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) { refs.remove(&key); continue; }
+                    let id = r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+                    let Some(p) = f3(r.get("translation")) else { continue };
+                    if id.contains("marker") { continue; }
+                    let dest = r.get("destination").filter(|d| d.is_object()).and_then(|d| Some((d.get("cell").and_then(|c| c.as_str()).unwrap_or("").to_lowercase(), f3(d.get("translation"))?)));
+                    refs.insert(key, (p, dest));
+                }
+            }
+        }
+        if refs.is_empty() { return None; }
+        let n = refs.len() as f32;
+        let c = refs.values().fold([0.0f32; 3], |a, (p, _)| [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n]);
+        let d2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+        let leads_back = |cell: &str, p: [f32; 3]| match from {
+            CellKey::Int(name) => cell == name.as_str(),
+            CellKey::Ext(g) => cell.is_empty() && format!("{},{}", (p[0] / 8192.0).floor() as i32, (p[1] / 8192.0).floor() as i32) == *g,
+        };
+        let back = refs.values().filter_map(|(p, d)| d.as_ref().filter(|(cell, dp)| leads_back(cell, *dp)).map(|(_, dp)| (*p, d2(*dp, door_pos))))
+            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
+        if let Some(b) = back {
+            let (dx, dy) = (c[0] - b[0], c[1] - b[1]);
+            let len = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = if len > 1.0 { (dx / len, dy / len) } else { (0.0, 1.0) };
+            // в Morrowind поворот вокруг Z по часовой стрелке от +Y: взгляд (sin z, cos z)
+            return Some(([b[0] + ux * 96.0, b[1] + uy * 96.0, b[2]], ux.atan2(uy), true));
+        }
+        let near = refs.values().map(|(p, _)| *p).min_by(|a, b| d2(*a, c).total_cmp(&d2(*b, c)))?;
+        Some((near, 0.0, false))
     }
 
     /// Apply to Selection: владелец и ранг/глобальная переменная для всех выбранных в окне рендера объектов

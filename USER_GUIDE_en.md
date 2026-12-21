@@ -200,7 +200,7 @@ Copy the source object, select the destination instance in Render Window and pre
 
 ## How do I preview an instance rotation?
 
-Double-click the placed instance in Render Window. Type new angles in Reference Data or use its spinner arrows. The render updates before saving, including for placed editor markers. Save in that block commits the reference change. Revert restores the saved values.
+Double-click the placed instance in Render Window. Type new angles in Reference Data or use its spinner arrows. The render updates before saving, including for placed editor markers. Save in that block commits the reference change. Revert restores the saved values. When a door gets a teleport to another cell, the exit marker is placed next to the door leading back, or, if there is none, at the object nearest the middle of that cell.
 
 ## How do I check an individual plugin and save a report?
 

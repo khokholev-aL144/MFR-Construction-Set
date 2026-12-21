@@ -335,8 +335,9 @@ pub struct KitDef {
     pub near: Vec<(Vec<String>, Vec<String>, f32)>,
     /// `attach = деталь | ID | доля`: на поставленную деталь (косяк) — такие предметы, как они висят на ней в игре
     pub attach: Vec<(Vec<String>, Vec<String>, f32)>,
-    /// `to_wall = ID | до скольких`: предмет придвигается к ближайшей стене, если она не дальше этого
-    pub to_wall: Vec<(Vec<String>, f32)>,
+    /// `to_wall = ID | до скольких | с какой доли высоты`: предмет придвигается к ближайшей стене, если она не дальше
+    /// этого; третье число (0–0.9) — стены должна касаться часть выше этой доли (сидящий скелет — спиной, а не ступнёй)
+    pub to_wall: Vec<(Vec<String>, f32, f32)>,
 }
 
 /// набор существ (`creatures = ключ | Имя | Name | образцы ID / запасные образцы | clan=приставка`): существа
@@ -518,7 +519,7 @@ pub fn parse_kits(text: &str) -> Vec<KitDef> {
                     "center" => { for id in ids(0) { kit.center.push((id, num(1, 0.5).clamp(0.0, 1.0))); } }
                     "near" => kit.near.push((ids(0), ids(1), num(2, 160.0).max(0.0))),
                     "attach" => kit.attach.push((ids(0), ids(1), num(2, 0.5).clamp(0.0, 1.0))),
-                    "to_wall" => kit.to_wall.push((ids(0), num(1, 96.0).clamp(0.0, 512.0))),
+                    "to_wall" => kit.to_wall.push((ids(0), num(1, 96.0).clamp(0.0, 512.0), num(2, 0.0).clamp(0.0, 0.9))),
                     _ => kit.ensure.push((ids(0), num(1, 12.0).max(1.0))),
                 }
             }
@@ -1497,9 +1498,27 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
     // правила разрежения: где уже стоят предметы каждой группы
     let mut spaced: Vec<Vec<V3>> = vec![vec![]; kit.spacing.len()];
     let spacing_of = |id: &str, cat: Cat| kit.spacing.iter().position(|(ids, _)| ids.iter().any(|p| if p == "creatures" { cat == Cat::Creature } else { pat_match(p, id) }));
+    // настоящая обстановка снимка (не свет, не существа, не звуки) из разрешённых настройками видов
+    let real = |s: &Vec<DecorItem>| s.iter().any(|i| o.allows(i.cat) && !matches!(i.cat, Cat::Light | Cat::Creature) && !i.id.starts_with("sound_"));
+    // запас для комнат, у которых в игре своих снимков нет или они пусты: снимки других комнат стиля
+    let mut room_keys: Vec<&String> = decor.by_piece.keys().filter(|k| k.contains("room")).collect();
+    room_keys.sort();
+    let mut room_spare: Vec<&Vec<DecorItem>> = room_keys.iter().flat_map(|k| decor.by_piece[*k].iter()).filter(|s| real(s)).collect();
+    if room_spare.is_empty() {
+        // у комнат стиля нет ни одного снимка с обстановкой — тогда снимки любых деталей стиля
+        let mut keys: Vec<&String> = decor.by_piece.keys().collect();
+        keys.sort();
+        room_spare = keys.iter().flat_map(|k| decor.by_piece[*k].iter()).filter(|s| real(s)).collect();
+    }
+    let no_pool: Vec<Vec<DecorItem>> = vec![];
+    let real_ids: std::collections::HashSet<&str> = decor.by_piece.values().flatten().flatten()
+        .filter(|i| !matches!(i.cat, Cat::Light | Cat::Creature) && !i.id.starts_with("sound_")).map(|i| i.id.as_str()).collect();
     for (si, (id, c, q)) in spots.iter().enumerate() {
-        let Some(pool) = decor.by_piece.get(id) else { continue };
-        if pool.is_empty() { continue; }
+        // комната не бывает пустой (просьба Эла): даже без своих снимков она обставляется снимками других комнат
+        let room = id.contains("room");
+        let pool = decor.by_piece.get(id).unwrap_or(&no_pool);
+        if pool.is_empty() && !(room && !room_spare.is_empty()) { continue; }
+        let start = out.len();
         // середина зала: только разрешённая мелочь, существа и звуки — проход свободен
         let bare = kit.bare.iter().find(|(ps, _)| ps.iter().any(|p| pat_match(p, id))).map(|b| &b.1);
         // свет других снимков этой же детали: второй фонарь у того же места не нужен (у двери пещеры — по одному с
@@ -1533,7 +1552,7 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
             }
         };
         let mut lit = k > 0 || bare.is_some();
-        if rng.chance(o.density) {
+        if !pool.is_empty() && rng.chance(o.density) {
             let s = &pool[rng.below(pool.len())];
             put(s, false, &mut out, &mut lit_at, sounds, &mut spaced);
             lit = lit || s.iter().any(|i| i.cat == Cat::Light);
@@ -1542,6 +1561,17 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
         if o.lights && !lit && rng.chance(0.25 + o.density * 0.5) {
             let lights: Vec<&Vec<DecorItem>> = pool.iter().filter(|s| s.iter().any(|i| i.cat == Cat::Light)).collect();
             if !lights.is_empty() { put(lights[rng.below(lights.len())], true, &mut out, &mut lit_at, sounds, &mut spaced); }
+        }
+        // последний проход: если комната осталась пустой — снимок с настоящей обстановкой, без учёта плотности
+        if room && k + 1 == o.mult.clamp(1, 4) {
+            let own: Vec<&Vec<DecorItem>> = pool.iter().filter(|s| real(s)).collect();
+            let cand = if own.is_empty() { &room_spare } else { &own };
+            // если пусто — до двух вещей: одну проверка расстановки может убрать (в стене, без опоры)
+            let had = out[start..].iter().any(|p| real_ids.contains(p.id.as_str()));
+            for _ in 0..6 {
+                if had || cand.is_empty() || out[start..].iter().filter(|p| real_ids.contains(p.id.as_str())).count() >= 2 { break; }
+                put(cand[rng.below(cand.len())], false, &mut out, &mut lit_at, sounds, &mut spaced);
+            }
         }
         }
     }
