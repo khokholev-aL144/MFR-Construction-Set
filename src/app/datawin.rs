@@ -209,6 +209,7 @@ impl DataWin {
 
     fn result(&self) -> Result<(Vec<String>, Option<String>), String> {
         let on: Vec<&DataEntry> = self.e.iter().filter(|e| e.load).collect();
+        if on.is_empty() { return Err(super::rescleanup::tr("Выбери хотя бы один плагин или мастер-файл: без него редактору не с чем работать.", "Select at least one plugin or master file: the editor needs something to work with.").into()); }
         if on.len() > MAX_PLUGINS { return Err(format!("{} {MAX_PLUGINS}: {}", tl("Too many plugins, the maximum is"), on.len())); }
         let active = on.iter().find(|e| e.active).map(|e| e.path.clone());
         let paths = on.iter().filter(|e| !e.active).map(|e| e.path.clone()).collect();
@@ -221,8 +222,16 @@ struct SysTime { y: u16, mo: u16, dow: u16, d: u16, h: u16, mi: u16, s: u16, ms:
 #[repr(C)] #[derive(Default, Clone, Copy)]
 struct FileTime { lo: u32, hi: u32 }
 extern "system" {
+    fn GetLocalTime(st: *mut SysTime);
     fn TzSpecificLocalTimeToSystemTime(tz: *const u8, local: *const SysTime, utc: *mut SysTime) -> i32;
     fn SystemTimeToFileTime(st: *const SysTime, ft: *mut FileTime) -> i32;
+}
+
+/// нынешнее местное время в виде времени и даты для ZIP
+pub(super) fn dos_now() -> (u16, u16) {
+    let mut t = SysTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    ((t.h << 11) | (t.mi << 5) | (t.s / 2), (t.y.clamp(1980, 2107) - 1980) << 9 | (t.mo.max(1) << 5) | t.d.max(1))
 }
 
 /// местное время (как его показывает Проводник) в SystemTime
@@ -239,25 +248,38 @@ fn local_to_system(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> Option<s
 }
 
 /// родные даты мастеров Morrowind (даты уточнил Антон, время везде 01:00 по местному времени)
-const MASTER_DATES: [(&str, [u16; 6]); 3] = [
+const MASTER_DATES: [(&str, [u16; 6]); 8] = [
     ("Morrowind.esm", [2002, 6, 21, 1, 0, 0]),
     ("Tribunal.esm", [2003, 7, 15, 1, 0, 0]),
     ("Bloodmoon.esm", [2003, 7, 28, 1, 0, 0]),
+    // дальше — необязательные: в каком порядке их ждут плагины, решил автор MFR
+    ("Tamriel_Data.esm", [2012, 1, 1, 1, 0, 0]),
+    ("Cyr_Main.esm", [2013, 2, 1, 1, 0, 0]),
+    ("Sky_Main.esm", [2014, 3, 1, 1, 0, 0]),
+    ("TR_Mainland.esm", [2015, 4, 1, 1, 0, 0]),
+    ("MFR.esm", [2020, 5, 1, 1, 0, 0]),
 ];
+/// сколько первых мастеров есть в любой полной игре: только об их отсутствии и сообщается
+const GAME_MASTERS: usize = 3;
 
 /// выставить мастерам даты создания и изменения; возвращает сообщение для строки состояния
 fn set_master_dates(dir: &std::path::Path) -> String {
     use std::os::windows::fs::FileTimesExt;
     let ru = super::i18n::is_ru();
-    let (mut ok, mut fail, mut missing) = (0, 0, 0);
-    for (name, d) in MASTER_DATES.iter() {
+    let (mut ok, mut fail, mut missing) = (vec![], vec![], vec![]);
+    for (i, (name, d)) in MASTER_DATES.iter().enumerate() {
         let p = dir.join(name);
-        if !p.exists() { missing += 1; continue; }
-        let Some(t) = local_to_system(d[0], d[1], d[2], d[3], d[4], d[5]) else { fail += 1; continue };
+        let short = name.trim_end_matches(".esm");
+        if !p.exists() { if i < GAME_MASTERS { missing.push(short); } continue; }
+        let Some(t) = local_to_system(d[0], d[1], d[2], d[3], d[4], d[5]) else { fail.push(short); continue };
         let r = std::fs::OpenOptions::new().write(true).open(&p).and_then(|f| f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t).set_created(t)));
-        if r.is_ok() { ok += 1; } else { fail += 1; }
+        if r.is_ok() { ok.push(short); } else { fail.push(short); }
     }
-    if ru { format!("Даты мастеров выставлены: {ok}, не найдено: {missing}, ошибок: {fail}") } else { format!("Master dates set: {ok}, not found: {missing}, errors: {fail}") }
+    let mut out = String::new();
+    for (names, text) in [(ok, if ru { "Даты выставлены" } else { "Dates set" }), (missing, if ru { "Не найдены" } else { "Not found" }), (fail, if ru { "Не удалось изменить" } else { "Could not change" })] {
+        if !names.is_empty() { out += &format!("{}{text}: {}.", if out.is_empty() { "" } else { " " }, names.join(", ")); }
+    }
+    out
 }
 
 fn check_box(ui: &Ui, rc: Rect, on: bool, bold: bool) {
@@ -519,7 +541,7 @@ impl App {
                 }
             }
             if l.btn(ui, rx + 185., 248., 175., 28., tl("Cancel"), true) { dw.metadata = None; }
-        } else if l.btn(ui, rx, 248., 360., 28., tl("Edit author and description"), cur_e.as_ref().is_some_and(|e| !e.esm)) {
+        } else if l.btn(ui, rx, 248., 360., 28., tl("Edit author and description"), cur_e.is_some()) {
             if let Some(entry) = &cur_e {
                 let hint = (self.st.enc != "auto").then_some(self.st.enc.as_str());
                 match mfrcs::core::PluginFile::open(&entry.path, hint).and_then(|f| {
@@ -601,7 +623,10 @@ impl App {
         if cur_esm { ui.interact(l.r(8.0, by, 240.0, 34.0), egui::Id::new("act_esm_tip"), Sense::hover()).on_hover_text(tl("A master file cannot be the active file. Convert it to ESP: File > ESP / ESM Converter.")); }
         if l.btn(ui, rx, by, 150.0, 34.0, tl("Details..."), dw.cur.is_some()) { dw.details = true; }
         if l.btn(ui, 842.0, by, 130.0, 34.0, tl("OK"), true) {
-            match dw.result() { Ok((p, a)) => *out = DataOut::Load(p, a), Err(m) => dw.msg = m }
+            match dw.result() { Ok((p, a)) => *out = DataOut::Load(p, a), Err(m) => {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(tl("Data Files")).set_description(&m).set_buttons(rfd::MessageButtons::Ok).show();
+                dw.msg = m;
+            } }
         }
         if l.btn(ui, 996.0, by, 132.0, 34.0, tl("Cancel"), true) { *out = DataOut::Cancel; }
         ui.allocate_rect(l.r(0.0, 0.0, BASE[0], BASE[1]), Sense::hover());
@@ -699,7 +724,7 @@ fn changing_author_and_description_only_changes_hedr_text() {
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
     use mfrcs::core::PluginFile;
 
-    let name = format!("mfrcs-metadata-{}-{}.esp", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let name = format!("mfrcs-metadata-{}-{}.esm", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     let path = std::env::temp_dir().join(name);
     let mut bytes = b"TES3".to_vec();
     bytes.extend(308u32.to_le_bytes());
@@ -738,4 +763,36 @@ fn changing_author_and_description_only_changes_hedr_text() {
     assert_eq!(author, "Автор");
     assert_eq!(summary, "Один\nДва");
     fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn ok_without_checked_files_asks_to_select_one() {
+    let entry = |load| DataEntry { name: "a.esm".into(), path: "a.esm".into(), size: 0, masters: vec![], esm: true, load, active: false, mtime: std::time::UNIX_EPOCH, created: None,
+        author: String::new(), summary: String::new(), version: 1.3, records: 0 };
+    let win = |load| DataWin { e: vec![entry(load)], sel: BTreeSet::new(), anchor: None, cur: None, msg: String::new(), details: false, filter: String::new(), scroll_y: 0., kb_scroll: None, metadata: None };
+    assert!(win(false).result().is_err());
+    assert_eq!(win(true).result(), Ok((vec!["a.esm".into()], None)));
+
+    let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut app = App::new(&ctx, vec![]);
+    app.load_files(vec![], None);
+    assert!(app.files.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn master_dates_follow_the_fixed_order_and_skip_absent_optional_masters() {
+    let dir = std::env::temp_dir().join(format!("mfrcs-master-dates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["Morrowind.esm", "Bloodmoon.esm", "MFR.esm", "TR_Mainland.esm", "Tamriel_Data.esm", "Cyr_Main.esm", "Other.esm"] { std::fs::write(dir.join(name), b"x").unwrap(); }
+    let date = |name: &str| std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+    let other = date("Other.esm");
+    let text = set_master_dates(&dir);
+    for (name, d) in MASTER_DATES.iter().filter(|(name, _)| dir.join(name).exists()) { assert_eq!(Some(date(name)), local_to_system(d[0], d[1], d[2], d[3], d[4], d[5]), "{name}"); }
+    let order: Vec<_> = MASTER_DATES.iter().map(|(name, _)| dir.join(name)).filter(|p| p.exists()).map(|p| std::fs::metadata(p).unwrap().modified().unwrap()).collect();
+    assert_eq!(order.len(), 6);
+    assert!(order.is_sorted() && other == date("Other.esm"));
+    assert!(text.contains("Tribunal") && !text.contains("Sky_Main"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

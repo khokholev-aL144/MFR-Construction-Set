@@ -88,17 +88,6 @@ fn stable(ui: &mut Ui, salt: &str, heads: &[(&str, f32)], rows: &[Row], filter: 
 }
 
 impl App {
-    fn pick_file(&mut self, v: &mut Value, p: &str, kind: &str, exts: &[&str]) {
-        let mut dlg = rfd::FileDialog::new().set_title(kind.to_string()).add_filter(kind, exts);
-        if let Some(base) = self.assets.browse_dir(kind) { dlg = dlg.set_directory(base); }
-        if let Some(f) = dlg.pick_file() {
-            if let Some(rel) = self.assets.relative_file(kind, &f) {
-                w::set(v, p, Value::String(rel));
-            } else {
-                self.log(super::i18n::tl("The file is outside the configured data directories."));
-            }
-        }
-    }
 
     fn play_rel(&mut self, rel: &str) {
         if let Some(b) = self.assets.read("Sound", rel) { snd::play(b); }

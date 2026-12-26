@@ -145,7 +145,6 @@ fn desktop_window(
 }
 
 impl App {
-    pub fn active_name(&self) -> String { self.active.map(|a| self.files[a].name()).unwrap_or_default() }
 
     pub fn update_title(&mut self, ctx: &egui::Context) {
         let t = match self.active {

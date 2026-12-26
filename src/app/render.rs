@@ -1,7 +1,7 @@
 //! 3D-окно (Render Window): сцена ячейки (объекты, ландшафт), камера как в TES CS, горячие клавиши, выбор объектов.
 //! Рисование идёт на видеокарте (r3gl), здесь: разбор данных ячейки, загрузка моделей и текстур порциями, отсечение, ввод.
 use super::nifview;
-use super::r3gl::{self, Batch, Frame, LineV, PartData, Shared, TexData, ISTRIDE, KIND_BILL, KIND_COLL, KIND_LAND, KIND_MODEL, KIND_WATER, BumpData};
+use super::r3gl::{self, Batch, Frame, LineV, PartData, Shared, TexData, ISTRIDE, KIND_BILL, KIND_FACE, KIND_POLE, KIND_COLL, KIND_LAND, KIND_MODEL, KIND_WATER, BumpData};
 use super::r3edit::{CellKey, EOp, RefSrc};
 use super::r3math::*;
 use super::ui::*;
@@ -88,7 +88,7 @@ pub(super) fn cell_use(files: &[PluginFile], recs: &[(usize, usize)], id: &str) 
 }
 
 #[derive(Clone)]
-pub(super) struct RefE { pub owner: String, personal_owner: Option<String>, pub num: u32, pub id: String, pub(super) pos: V3, pub(super) rot: V3, pub(super) scale: f32, pub(super) deleted: bool, pub file: usize, pub(super) rec: usize, pub door_destination: Option<([f32; 3], String)>,
+pub(super) struct RefE { pub owner: String, personal_owner: Option<String>, pub num: u32, pub id: String, pub(super) pos: V3, pub(super) rot: V3, pub(super) scale: f32, pub(super) deleted: bool, pub file: usize, pub(super) rec: usize, pub door_destination: Option<([f32; 3], String)>, pub(super) door_turn: V3,
     /// удалённый объект: ID, положение, поворот и масштаб его последней неудалённой версии из более раннего файла (мастера)
     pub(super) prev: Option<(String, V3, V3, f32)> }
 
@@ -124,14 +124,14 @@ pub(super) fn parse_cell(f: &PluginFile, fi: usize, r: usize, masters: &[String]
                 let v = le_u32(d, 0);
                 let mi = (v >> 24) as usize;
                 let owner = if mi == 0 { own.to_string() } else { masters.get(mi - 1).cloned().unwrap_or_default() };
-                cur = Some(RefE { owner, personal_owner: None, num: v & 0xFFFFFF, id: String::new(), pos: [0.; 3], rot: [0.; 3], scale: 1.0, deleted: false, file: fi, rec: r, door_destination: None, prev: None });
+                cur = Some(RefE { owner, personal_owner: None, num: v & 0xFFFFFF, id: String::new(), pos: [0.; 3], rot: [0.; 3], scale: 1.0, deleted: false, file: fi, rec: r, door_destination: None, door_turn: [0.; 3], prev: None });
             }
             b"NAME" if in_refs => { if let Some(c) = cur.as_mut() { c.id = text(f.enc, d); } }
             b"ANAM" if in_refs => { if let Some(c) = cur.as_mut() { c.personal_owner = Some(text(f.enc, d)); } }
             b"XSCL" if in_refs => { if let Some(c) = cur.as_mut() { c.scale = le_f32(d, 0); } }
             b"DATA" if in_refs && d.len() >= 24 => { if let Some(c) = cur.as_mut() { c.pos = [le_f32(d, 0), le_f32(d, 4), le_f32(d, 8)]; c.rot = [le_f32(d, 12), le_f32(d, 16), le_f32(d, 20)]; } }
             b"DODT" if d.len() >= 24 => {
-                if let Some(c) = cur.as_mut() { c.door_destination = Some(([le_f32(d, 0), le_f32(d, 4), le_f32(d, 8)], String::new())); }
+                if let Some(c) = cur.as_mut() { (c.door_destination, c.door_turn) = (Some(([le_f32(d, 0), le_f32(d, 4), le_f32(d, 8)], String::new())), [le_f32(d, 12), le_f32(d, 16), le_f32(d, 20)]); }
             }
             b"DNAM" => {
                 if let Some((_, name)) = cur.as_mut().and_then(|c| c.door_destination.as_mut()) { *name = text(f.enc, d); }
@@ -181,7 +181,7 @@ pub struct SInst {
     pub ghost: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Camera { pub pos: V3, pub yaw: f32, pub pitch: f32 }
 impl Camera {
     pub fn fwd(&self) -> V3 { let (sy, cy) = self.yaw.sin_cos(); let (sp, cp) = self.pitch.sin_cos(); [cp * sy, cp * cy, sp] }
@@ -200,7 +200,7 @@ impl Camera {
     }
 }
 
-pub(super) struct BaseInfo { pub(super) tag: [u8; 4], pub(super) model: Option<String>, radius: Option<f32>, lcol: [f32; 3], bsc: f32 }
+pub(super) struct BaseInfo { pub(super) tag: [u8; 4], pub(super) model: Option<String>, pub(super) radius: Option<f32>, pub(super) lcol: [f32; 3], bsc: f32 }
 
 /// нажатие левой кнопки: что было под курсором
 #[derive(Clone)]
@@ -308,12 +308,14 @@ pub struct R3 {
     pub lights: bool,
     pub objects: bool,
     pub sel: BTreeSet<usize>,
+    /// выделение до одиночного щелчка по одному из выбранных объектов: двойной щелчок по нему открывает форму и
+    /// возвращает остальных (номер экземпляра, выделение, поколение данных и число экземпляров)
+    pub sel_before: Option<(usize, BTreeSet<usize>, u64, usize)>,
     /// меню Q и скрытые объекты (владелец -> номера), ландшафт и вода, камера из QuickStart
     pub menu: Option<super::r3menu::MenuSt>,
     /// рамка массового выделения: где нажали ЛКМ на пустом месте
     pub boxsel: Option<Pos2>,
     pub hide_land: bool, pub hide_water: bool,
-    pub qs_cam: Option<Camera>,
     pub group_scale: bool, pub world_rot: bool, group_rotate: bool, pub land_sensitivity: f32, clip_factor: f32,
     pub(super) travel_draft: Option<TravelDraft>,
     travel_markers: HashMap<CellKey, Vec<(V3, V3)>>,
@@ -329,8 +331,11 @@ pub struct R3 {
     pub last_err: String,
     pivot: Option<V3>,
     per_part: Vec<Vec<u32>>,
+    /// середина и радиус полупрозрачных частей: их рисуют от дальних к ближним
+    blended: HashMap<usize, (V3, f32)>,
     pub visible: usize,
-    pub need_fit: bool,
+    /// вид, поставленный в начале загрузки ячейки; None — уточнять вид в конце не нужно
+    pub fit_cam: Option<Camera>,
     pub frame_ms: f32,
     pub reload: bool,
     pub radius: i32, pub rot_pivot: Option<(V3, f32)>,
@@ -411,8 +416,8 @@ impl Default for R3 {
             shared: Arc::new(Mutex::new(Shared::default())), cell: None, title: String::new(), insts: vec![], cell_objects: vec![], models: vec![], model_ix: HashMap::new(), body_idx: HashMap::new(), body_gen: u64::MAX, npc_cache: HashMap::new(), skels: HashMap::new(), pg: vec![], pg_edit: false, pg_sel: vec![], pg_drag: None, pg_names: HashMap::new(), pg_dirty: vec![], pg_error: false, view_cmd: None, tex_ix: HashMap::new(),
             next_part: 0, next_tex: 0, mq: VecDeque::new(), land_q: VecDeque::new(), land_names: HashMap::new(), land_active: None, land_act: vec![], land_act_new: vec![], land_keys: HashMap::new(), land_tris: vec![],
             cam: Camera { pos: [0., -1500., 800.], yaw: 0.0, pitch: -0.4 }, bright: true, fog_on: false, snap_grid: false, snap_angle: false, snap_step: 128.0, snap_deg: 45.0, snap_axis: 0, snap_tilt: true, rot_cursor: true, sel_style: 0, keys: Default::default(), drag: None, wire: false, markers: true, smoke: false, borders: false, step_animation: false, anim_frame: 0, anim_models: HashMap::new(), print_screen_down: false, coll: false, lights: false, objects: true,
-            sel: BTreeSet::new(), travel_draft: None, travel_markers: HashMap::new(), travel_gen: None, sel_last: None, gen_seen: u64::MAX, ext: false, grid: (0, 0), info: CellInfo::default(), models_total: 0, loading: false, last_err: String::new(), pivot: None,
-            per_part: vec![], visible: 0, need_fit: false, frame_ms: 0.0, reload: false, radius: 1, rot_pivot: None, hover_id: None, hover_sel: false, land_src: HashMap::new(), static_parts: vec![], land_stamp: None, water_tiles: vec![], water_parts: vec![], hover_dist: 1500.0, hover_stale: true, door_idx: HashMap::new(), door_gen: u64::MAX, focus: None, land_edit: false, land_key: false, land_col: HashMap::new(), land_tex: HashMap::new(), land_dh: vec![], land_over: HashMap::new(), land_dirty: vec![], land_hist: vec![], land_redo: vec![], land_snap: None, land_changed: false, land_pid: HashMap::new(), land_pick_ix: HashMap::new(), menu: None, boxsel: None, hide_land: false, hide_water: false, qs_cam: None, group_scale: false, world_rot: true, group_rotate: true, land_sensitivity: 1., clip_factor: 1., land_stroke: None, land_ring: None, paint_pt: [f32::MAX; 3], land_pickhold: false, ls: Default::default(), layers: Default::default(),
+            sel: BTreeSet::new(), sel_before: None, travel_draft: None, travel_markers: HashMap::new(), travel_gen: None, sel_last: None, gen_seen: u64::MAX, ext: false, grid: (0, 0), info: CellInfo::default(), models_total: 0, loading: false, last_err: String::new(), pivot: None,
+            per_part: vec![], blended: HashMap::new(), visible: 0, fit_cam: None, frame_ms: 0.0, reload: false, radius: 1, rot_pivot: None, hover_id: None, hover_sel: false, land_src: HashMap::new(), static_parts: vec![], land_stamp: None, water_tiles: vec![], water_parts: vec![], hover_dist: 1500.0, hover_stale: true, door_idx: HashMap::new(), door_gen: u64::MAX, focus: None, land_edit: false, land_key: false, land_col: HashMap::new(), land_tex: HashMap::new(), land_dh: vec![], land_over: HashMap::new(), land_dirty: vec![], land_hist: vec![], land_redo: vec![], land_snap: None, land_changed: false, land_pid: HashMap::new(), land_pick_ix: HashMap::new(), menu: None, boxsel: None, hide_land: false, hide_water: false, group_scale: false, world_rot: true, group_rotate: true, land_sensitivity: 1., clip_factor: 1., land_stroke: None, land_ring: None, paint_pt: [f32::MAX; 3], land_pickhold: false, ls: Default::default(), layers: Default::default(),
         };
         r.make_builtin();
         r
@@ -429,10 +434,16 @@ fn nif_log(rel: &str, msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(super::ui::exe_dir().join("MFRCS_nif.log")) { let _ = writeln!(f, "{line}"); }
 }
 
+/// координаты добавочных слоёв (от детальной текстуры до светящейся) у вершин, где этих слоёв нет
+const NO_LAYERS: [f32; r3gl::VSTRIDE - 12] = [0.; r3gl::VSTRIDE - 12];
+
+/// при переходе к соседней ячейке модели прежних мест копятся; после этого числа сцена собирается заново
+const MODELS_KEPT: usize = 3000;
+
 fn water_quad(x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> (Vec<f32>, Vec<u32>) {
     let k = 1.0 / 768.0;
     let mut v = vec![];
-    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] { v.extend_from_slice(&[x, y, z, 0., 0., 1., x * k, y * k, 1., 1., 1., 1., 0., 0., 0., 0., 0., 0.]); }
+    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] { v.extend_from_slice(&[x, y, z, 0., 0., 1., x * k, y * k, 1., 1., 1., 1.]); v.extend_from_slice(&NO_LAYERS); }
     (v, vec![0, 1, 2, 0, 2, 3])
 }
 
@@ -450,7 +461,7 @@ fn box_geom(mn: V3, mx: V3) -> (Vec<f32>, Vec<u32>) {
     for (n, q) in faces.iter() {
         let b = (v.len() / r3gl::VSTRIDE) as u32;
         for (k, p) in q.iter().enumerate() {
-            v.extend_from_slice(p); v.extend_from_slice(n); v.extend_from_slice(&[(k & 1) as f32, (k >> 1) as f32]); v.extend_from_slice(&[1., 1., 1., 1., 0., 0., 0., 0., 0., 0.]);
+            v.extend_from_slice(p); v.extend_from_slice(n); v.extend_from_slice(&[(k & 1) as f32, (k >> 1) as f32]); v.extend_from_slice(&[1.; 4]); v.extend_from_slice(&NO_LAYERS);
         }
         idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
@@ -467,6 +478,16 @@ fn group_rotation_center(edit: &EditSt, enabled: bool) -> Option<V3> {
         let sum = edit.orig.iter().fold([0.; 3], |sum, &(pos, _, _)| add(sum, pos));
         mul(sum, 1. / edit.orig.len() as f32)
     })
+}
+
+/// очередь куполов неба: такие части рисуются первыми и не обрезаются дальностью видимости
+const DOME: i32 = -10_000;
+
+/// место полупрозрачной части в очереди: дальние раньше ближних, а то, внутри чего стоит камера (купол неба), раньше всего и от большего к меньшему.
+/// Расстояния округлены примерно до 8 %, чтобы соседние копии одной модели рисовались одним вызовом.
+fn blend_order(dist: f32, rad: f32) -> i32 {
+    let step = |v: f32| (v.max(1.0).ln() * 12.0) as i32;
+    if dist < rad * 0.6 && rad > 500.0 { DOME - (rad.min(1e6) * 10.0) as i32 } else { -step(dist) }
 }
 
 impl R3 {
@@ -524,19 +545,24 @@ impl R3 {
             let (v, idx) = box_geom(mn, mx);
             let pid = self.next_part; self.next_part += 1;
             let pick = pick_of(&v, &idx);
-            if let Ok(mut s) = self.shared.lock() { s.parts_new.push((pid, PartData { verts: v, idx, env: None, detail: None, decal: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex: None, mode: 0, thr: 0, two: false, col, clamp: 3, kind: KIND_MODEL })); }
+            if let Ok(mut s) = self.shared.lock() { s.parts_new.push((pid, PartData { verts: v, idx, env: None, detail: None, decal: None, glow: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex: None, mode: 0, thr: 0, two: false, col, clamp: 3, kind: KIND_MODEL })); }
             let c = mul(add(mn, mx), 0.5);
             self.models.push(ModelE { path: format!("*{name}"), st: MState::Ready, triangles: 0, parts: vec![pid], mparts: vec![], sparts: vec![], pick: Arc::new(PickData { parts: vec![pick] }), bmin: mn, bmax: mx, center: c, rad: len(sub(mx, c)), marker: false });
         }
     }
 
-    pub fn reset_scene(&mut self) {
+    /// переход в соседнюю ячейку: загруженные модели и текстуры остаются, большая часть их нужна и там
+    fn leave_cell(&mut self) {
         self.pivot = None;
         self.anim_frame = 0;
-        self.anim_models.clear();
         self.insts.clear();
         self.cell_objects.clear();
         self.sel.clear();
+    }
+
+    pub fn reset_scene(&mut self) {
+        self.leave_cell();
+        self.anim_models.clear();
         self.mq.clear();
         self.land_q.clear();
         self.land_tris.clear();
@@ -550,8 +576,9 @@ impl R3 {
         self.model_ix.clear();
         self.tex_ix.clear();
         self.next_part = 0;
+        self.blended.clear();
         self.next_tex = 0;
-        if let Ok(mut s) = self.shared.lock() { s.clear = true; s.parts_new.clear(); s.parts_remove.clear(); s.tex_new.clear(); }
+        if let Ok(mut s) = self.shared.lock() { s.clear = true; s.parts_new.clear(); s.parts_remove.clear(); s.tex_new.clear(); s.tex_bytes = 0; s.tex_wait = 0; s.tex_bad.clear(); s.scene += 1; }
         self.make_builtin();
     }
 }
@@ -647,7 +674,6 @@ impl App {
     /// стрелки DoorMarker ячейки (индекс дверей должен быть готов: ensure_door_idx)
     pub fn door_markers_of(&self, key: &CellKey) -> Vec<DoorSrc> { self.r3.door_idx.get(&Self::door_key(key)).cloned().unwrap_or_default() }
 
-    pub fn door_count(&self, key: &CellKey) -> usize { self.r3.door_idx.get(&Self::door_key(key)).map_or(0, |v| v.len()) }
 
     /// загружает ячейку (запись f,r) в окно рендера
     fn r3_travel_index(&self, r3: &mut R3) {
@@ -684,11 +710,15 @@ impl App {
         }
 
         let same = r3.cell == Some((f, r));
-        if !same { r3.reset_scene(); }
-        else { r3.insts.clear(); }
-        r3.cell = Some((f, r));
         let (mut id, extra) = { let rec = &self.files[f].recs[r]; (rec.id.clone(), rec.extra.clone()) };
         let ext = !extra.is_empty();
+        let near = ext && r3.ext && r3.cell.is_some() && r3.models.len() < MODELS_KEPT && extra.split_once(',')
+            .and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)))
+            .is_some_and(|(x, y)| (x - r3.grid.0).abs().max((y - r3.grid.1).abs()) <= 2 * self.st.ext_radius.clamp(0, 2) + 1);
+        if same { r3.insts.clear(); }
+        else if near { r3.leave_cell(); }
+        else { r3.reset_scene(); }
+        r3.cell = Some((f, r));
         if ext && id.is_empty() { id = self.cell_title(f, r); }
         r3.ext = ext;
         let mut grid = (0, 0);
@@ -854,7 +884,7 @@ impl App {
                 let id = r3.next_part;
                 r3.next_part += 1;
                 if let Ok(mut shared) = r3.shared.lock() {
-                    shared.parts_new.push((id, PartData { verts, idx, env: None, detail: None, decal: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex, mode: 2, thr: 0, two: true, col, clamp: 3, kind: KIND_WATER }));
+                    shared.parts_new.push((id, PartData { verts, idx, env: None, detail: None, decal: None, glow: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex, mode: 2, thr: 0, two: true, col, clamp: 3, kind: KIND_WATER }));
                 }
                 r3.water_parts.push(id);
             }
@@ -882,7 +912,8 @@ impl App {
         r3.land_src = land;
         r3.loading = true;
         r3.gen_seen = self.gen;
-        if !same { r3.need_fit = true; }
+        // камера сразу у места загрузки; когда размеры моделей станут известны, вид уточнится, если его не меняли
+        if !same { r3.fit_view(); r3.fit_cam = Some(r3.cam); }
         self.r3 = r3;
         self.st.render_win = true;
         self.layers_resolve();
@@ -897,9 +928,9 @@ impl App {
         if key.starts_with("textures\\") { key = key[9..].to_string(); }
         if let Some(t) = r3.tex_ix.get(&key) { return *t; }
         r3log(&format!("T {key}"));
-        let res = self.assets.rgba("Textures", &key).map(|img| {
+        let res = self.assets.packed("Textures", &key).map(|bytes| {
             let id = r3.next_tex; r3.next_tex += 1;
-            if let Ok(mut s) = r3.shared.lock() { s.tex_new.push((id, TexData { w: img.w as u32, h: img.h as u32, rgba: img.rgba.clone() })); }
+            r3gl::decode(&r3.shared, id, key.clone(), bytes);
             id
         });
         r3.tex_ix.insert(key, res);
@@ -939,6 +970,7 @@ impl App {
             let env = p.env.as_ref().and_then(|t| self.r3_tex(r3, t));
             let detail = p.detail.as_ref().and_then(|d| self.r3_tex(r3, &d.texture).map(|id| (id, d.clamp)));
             let decal = p.decal.as_ref().and_then(|d| self.r3_tex(r3, &d.texture).map(|id| (id, d.clamp)));
+            let glow = p.glow.as_ref().and_then(|d| self.r3_tex(r3, &d.texture).map(|id| (id, d.clamp)));
             let bump = p.bump.as_ref().filter(|_| env.is_some()).and_then(|b| {
                 self.r3_tex(r3, &b.map.texture).map(|id| BumpData {
                     id, clamp: b.map.clamp, luma: b.luma, matrix: b.matrix,
@@ -948,14 +980,16 @@ impl App {
             let n = p.v.len();
             let mut verts = Vec::with_capacity(n * r3gl::VSTRIDE);
             for i in 0..n {
-                verts.extend_from_slice(&p.v[i]);
-                verts.extend_from_slice(p.n.get(i).unwrap_or(&[0., 0., 1.]));
+                let (pos, nrm) = match &p.face { Some(f) => (f.center, f.at[i]), None => (p.v[i], p.n.get(i).copied().unwrap_or([0., 0., 1.])) };
+                verts.extend_from_slice(&pos);
+                verts.extend_from_slice(&nrm);
                 verts.extend_from_slice(p.uv.get(i).unwrap_or(&[0., 0.]));
                 let default_color = [1., 1., 1., if decal.is_some() { p.alpha } else { 1.0 }];
                 verts.extend_from_slice(p.c.get(i).unwrap_or(&default_color));
                 verts.extend_from_slice(p.detail.as_ref().and_then(|d| d.uv.get(i)).unwrap_or(&[0.0; 2]));
                 verts.extend_from_slice(p.bump.as_ref().and_then(|b| b.map.uv.get(i)).unwrap_or(&[0.0; 2]));
                 verts.extend_from_slice(p.decal.as_ref().and_then(|d| d.uv.get(i)).unwrap_or(&[0.0; 2]));
+                verts.extend_from_slice(p.glow.as_ref().and_then(|d| d.uv.get(i)).unwrap_or(&[0.0; 2]));
             }
             if !p.coll && !p.bill { pick.parts.push((p.v.clone(), p.idx.clone(), p.two)); }
             let pid = old.get(part_index).copied().unwrap_or_else(|| {
@@ -967,7 +1001,12 @@ impl App {
             // лампочка источника света без модели: колба полупрозрачная, как в TES CS (крестик остаётся сплошным)
             let glass = path.to_lowercase().ends_with("marker_light.nif") && p.idx.len() / 3 > 24;
             let col = if glass { [col[0], col[1], col[2], 0.42] } else { col };
-            if let Ok(mut s) = r3.shared.lock() { s.parts_new.push((pid, PartData { verts, idx: p.idx.clone(), env, detail, decal, bump, material_ambient: if grey { [0.0; 3] } else { p.ambient }, emissive: if grey { [0.0; 3] } else { p.emissive }, tex, mode: if glass { 2 } else { p.mode }, thr: p.thr, two: p.two, col, clamp: p.clamp, kind: if p.coll { KIND_COLL } else if p.bill { KIND_BILL } else { KIND_MODEL } })); }
+            if let Ok(mut s) = r3.shared.lock() { s.parts_new.push((pid, PartData { verts, idx: p.idx.clone(), env, detail, decal, glow, bump, material_ambient: if grey { [0.0; 3] } else { p.ambient }, emissive: if grey { [0.0; 3] } else { p.emissive }, tex, mode: if glass { 2 } else { p.mode }, thr: p.thr, two: p.two, col, clamp: p.clamp, kind: if p.coll { KIND_COLL } else if p.bill { KIND_BILL } else if let Some(f) = &p.face { if f.pole { KIND_POLE } else { KIND_FACE } } else { KIND_MODEL } })); }
+            let soft = !p.coll && (glass || p.mode == 2 || p.mode == 6);
+            if soft && !p.v.is_empty() {
+                let (lo, hi) = p.v.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| (std::array::from_fn(|k| lo[k].min(v[k])), std::array::from_fn(|k| hi[k].max(v[k]))));
+                r3.blended.insert(pid, (mul(add(lo, hi), 0.5), len(sub(hi, lo)) * 0.5));
+            } else { r3.blended.remove(&pid); }
             ids.push(pid);
             if p.mk { mids.push(pid); }
             // дым и туман (частицы без огня и искр) можно скрыть: остаётся каркас объекта
@@ -1182,7 +1221,7 @@ impl App {
                     let al = if k == 0 { 1.0 } else if cum[j][i] > 1e-6 { (w / cum[j][i]).clamp(0.0, 1.0) } else { 0.0 };
                     let (x, y) = (tx as usize * 4 + i, ty as usize * 4 + j);
                     let mut c = vcol(x, y); c[3] = al;
-                    ent.0.extend_from_slice(&vpos(x, y)); ent.0.extend_from_slice(&vnrm(x, y)); ent.0.extend_from_slice(&[u, v]); ent.0.extend_from_slice(&c); ent.0.extend_from_slice(&[0.0; 6]);
+                    ent.0.extend_from_slice(&vpos(x, y)); ent.0.extend_from_slice(&vnrm(x, y)); ent.0.extend_from_slice(&[u, v]); ent.0.extend_from_slice(&c); ent.0.extend_from_slice(&NO_LAYERS);
                 } }
                 for j in 0..4u32 { for i in 0..4u32 {
                     let a = base + j * 5 + i;
@@ -1207,7 +1246,7 @@ impl App {
             let tex = name.as_ref().and_then(|n| self.r3_tex(r3, n));
             let col = if tex.is_none() { [0.45, 0.40, 0.32, 1.0] } else { [1., 1., 1., 1.] };
             let pid = match r3.land_pid.get(&(g.0, g.1, ti)) { Some(&p) => p, None => { let p = r3.next_part; r3.next_part += 1; r3.land_pid.insert((g.0, g.1, ti), p); r3.static_parts.push(p); p } };
-            if let Ok(mut s) = r3.shared.lock() { s.parts_new.push((pid, PartData { verts, idx, env: None, detail: None, decal: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex, mode: 3, thr: 0, two: true, col, clamp: 3, kind: KIND_LAND })); }
+            if let Ok(mut s) = r3.shared.lock() { s.parts_new.push((pid, PartData { verts, idx, env: None, detail: None, decal: None, glow: None, bump: None, material_ambient: [0.0; 3], emissive: [0.0; 3], tex, mode: 3, thr: 0, two: true, col, clamp: 3, kind: KIND_LAND })); }
         }
         // для выбора: вся сетка
         let pts: Vec<[f32; 3]> = (0..65 * 65).map(|i| vpos(i % 65, i / 65)).collect();
@@ -1216,12 +1255,21 @@ impl App {
         match r3.land_pick_ix.get(&g) { Some(&i) => r3.land_tris[i] = PickData { parts: vec![(pts, idx, true)] }, None => { r3.land_pick_ix.insert(g, r3.land_tris.len()); r3.land_tris.push(PickData { parts: vec![(pts, idx, true)] }); } }
     }
 
-    /// грузит порцию данных за кадр (не больше ~10 мс); true, если ещё осталась работа
+    /// грузит порцию данных за кадр; true, если ещё осталась работа
     pub fn r3_pump(&mut self) -> bool {
         if !self.r3.loading { return false; }
         let mut r3 = std::mem::take(&mut self.r3);
+        // файл не распаковался: берётся запасной (другой формат или корень Textures)
+        let bad = r3.shared.lock().map(|mut s| std::mem::take(&mut s.tex_bad)).unwrap_or_default();
+        for (id, name) in bad {
+            if let Some(img) = self.assets.rgba("Textures", &name) {
+                if let Ok(mut s) = r3.shared.lock() { s.push_tex(id, TexData { w: img.w as u32, h: img.h as u32, rgba: img.rgba.clone() }); }
+            }
+        }
+        // в полёте важнее плавность, в остальное время — скорость загрузки
+        let budget = if r3.fly.is_some() { 10 } else { 40 };
         let t0 = Instant::now();
-        while t0.elapsed().as_millis() < 10 {
+        while t0.elapsed().as_millis() < budget {
             if let Some(g) = r3.land_q.pop_front() { self.r3_build_land(&mut r3, g); continue; }
             if let Some(mi) = r3.mq.pop_front() { self.r3_load_model(&mut r3, mi); continue; }
             break;
@@ -1229,7 +1277,7 @@ impl App {
         let more = !r3.mq.is_empty() || !r3.land_q.is_empty();
         if !more {
             r3.loading = false;
-            if let Some(c) = r3.qs_cam.take() { r3.cam = c; r3.need_fit = false; } else if r3.need_fit { r3.fit_view(); r3.need_fit = false; }
+            if r3.fit_cam.take().is_some_and(|c| c == r3.cam) { r3.fit_view(); }
             // отладка: MFRCS_R3FOCUS="id[,расстояние[,yaw градусов[,pitch градусов]]]" ставит камеру на первый объект с таким ID
             if let Ok(v) = std::env::var("MFRCS_R3CAM") {
                 let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -1773,19 +1821,39 @@ impl R3 {
         // единичный экземпляр для ландшафта и воды
         insts.extend_from_slice(&IDENT); insts.extend_from_slice(&[0., 0., 0., 0.]);
         for &pid in self.static_parts.iter().chain(&self.water_parts) { batches.push(Batch { part: pid, first: 0, count: 1, sel: false }); }
+        let mut push = |insts: &mut Vec<f32>, i: u32| {
+            let s = &self.insts[i as usize];
+            insts.extend_from_slice(&s.mat);
+            // x: выбран (1) и полупрозрачный слой (+2); yzw: цвет подсветки слоя
+            let sel = if self.sel.contains(&(i as usize)) { 1.0 } else { 0.0 };
+            if s.ghost { insts.extend_from_slice(&[sel + 2.0, 0.55, 0.55, 0.58]); return; }
+            match self.layers.tint(s) { Some((c, ghost)) => insts.extend_from_slice(&[sel + if ghost { 2.0 } else { 0.0 }, c[0].max(0.004), c[1], c[2]]), None => insts.extend_from_slice(&[sel, 0., 0., 0.]) }
+        };
+        let mut soft: Vec<(i32, usize, u32)> = vec![];
         for (pid, list) in self.per_part.iter().enumerate() {
             if list.is_empty() { continue; }
+            if let Some(&(c, r)) = self.blended.get(&pid) {
+                soft.extend(list.iter().map(|&i| {
+                    let s = &self.insts[i as usize];
+                    (blend_order(len(sub(xform_point(&s.mat, c), cam)), r * len([s.mat[0], s.mat[1], s.mat[2]])), pid, i)
+                }));
+                continue;
+            }
             let first = (insts.len() / ISTRIDE) as u32;
             let has_sel = list.iter().any(|&i| self.sel.contains(&(i as usize)));
-            for &i in list {
-                let s = &self.insts[i as usize];
-                insts.extend_from_slice(&s.mat);
-                // x: выбран (1) и полупрозрачный слой (+2); yzw: цвет подсветки слоя
-                let sel = if self.sel.contains(&(i as usize)) { 1.0 } else { 0.0 };
-                if s.ghost { insts.extend_from_slice(&[sel + 2.0, 0.55, 0.55, 0.58]); continue; }
-                match self.layers.tint(s) { Some((c, ghost)) => insts.extend_from_slice(&[sel + if ghost { 2.0 } else { 0.0 }, c[0].max(0.004), c[1], c[2]]), None => insts.extend_from_slice(&[sel, 0., 0., 0.]) }
-            }
+            for &i in list { push(&mut insts, i); }
             batches.push(Batch { part: pid, first, count: list.len() as u32, sel: has_sel });
+        }
+        soft.sort_unstable();
+        let domes: Vec<usize> = soft.iter().filter(|s| s.0 <= DOME).map(|s| s.1).collect();
+        for (_, pid, i) in soft {
+            let first = (insts.len() / ISTRIDE) as u32;
+            push(&mut insts, i);
+            let sel = self.sel.contains(&(i as usize));
+            match batches.last_mut() {
+                Some(b) if b.part == pid && b.first + b.count == first => { b.count += 1; b.sel |= sel; }
+                _ => batches.push(Batch { part: pid, first, count: 1, sel }),
+            }
         }
         // выбранные экземпляры отдельным списком: по нему рисуется контур
         let mut sel_batches: Vec<Batch> = vec![];
@@ -1899,7 +1967,7 @@ impl R3 {
         let frame = Frame {
             vp, cam, fwd: self.cam.fwd(), right: self.cam.right(), up: self.cam.up(), fog, fogc: fog_color, vps: [2.0 / vpx.0.max(1.0), 2.0 / vpx.1.max(1.0)], bright: self.bright, wire: self.wire, show_coll: self.coll, hide_land: self.hide_land, hide_water: self.hide_water,
             ambient: if self.info.interior && self.info.has_ambi { self.info.ambient } else if self.info.ambient == [0.; 3] { [0.45; 3] } else { self.info.ambient }, sun: if self.info.interior && self.info.has_ambi { self.info.sun } else if self.info.sun == [0.; 3] { [0.8; 3] } else { self.info.sun }, sun_dir: norm([-0.3, -0.4, -0.85]), lights,
-            bg: if fog_active { fog_color } else { [70.0 / 255.0, 52.0 / 255.0, 40.0 / 255.0] }, batches, sel_batches, ownership_batches, lines_depth: depth, lines_top: top, tris_depth: tris,
+            bg: if fog_active { fog_color } else { [70.0 / 255.0, 52.0 / 255.0, 40.0 / 255.0] }, batches, domes, sel_batches, ownership_batches, lines_depth: depth, lines_top: top, tris_depth: tris,
         };
         if let Ok(mut s) = self.shared.lock() { s.frame = frame; s.insts = insts; }
     }
@@ -1945,7 +2013,7 @@ impl App {
                 return true;
             }
         } else {
-            if !available || !focused || self.r3.need_fit || ctx.memory(|m| m.any_popup_open())
+            if !available || !focused || ctx.memory(|m| m.any_popup_open())
                 || ui.input(|i| i.pointer.any_down()) || self.r3.edit.is_some()
             {
                 return false;
@@ -2045,7 +2113,7 @@ impl App {
                 if let Some((file, record)) = cell {
                     let cam = self.r3.cam;
                     self.r3_load_cell(file, record);
-                    self.r3.need_fit = false;
+                    self.r3.fit_cam = None;
                     self.r3.cam = cam;
                     ctx.request_repaint();
                 }
@@ -2058,6 +2126,11 @@ impl App {
     pub fn render_window(&mut self, ui: &mut Ui) {
         let t0 = Instant::now();
         if self.r3_pump() { ui.ctx().request_repaint(); }
+        else if let Ok(s) = self.r3.shared.lock() {
+            // текстуры ещё распаковываются в фоне
+            if !s.tex_bad.is_empty() { self.r3.loading = true; }
+            if s.tex_wait > 0 || !s.tex_new.is_empty() || !s.tex_bad.is_empty() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(15)); }
+        }
         // данные изменились (правка, отмена, загрузка плагинов): перечитываем ячейку, не трогая камеру
         if let Some((f, r)) = self.r3.cell {
             let busy = ui.input(|i| i.pointer.any_down());
@@ -2469,8 +2542,13 @@ impl App {
                 if pr.void && r3.edit.is_none() { r3.sel.clear(); }
                 else if (ptr - pr.pos).length() <= 4.0 && r3.edit.is_none() {
                     if dbl { if let Some(i) = pr.obj { if r3.editable(i) { let s = &r3.insts[i]; open_form = Some((RefSrc { owner: s.owner.clone(), num: s.num, file: s.file, rec: s.rec }, s.id.clone())); } else if r3.insts[i].file == usize::MAX && r3.insts[i].id == "DoorMarker" { open_marker = Some(r3.insts[i].pos); } } }
+                    let stamp = (r3.gen_seen, r3.insts.len());
+                    let back = r3.sel_before.take().filter(|b| dbl && !pr.ctrl && pr.obj == Some(b.0) && (b.2, b.3) == stamp);
                     match pr.obj {
-                        Some(i) => { if pr.ctrl { if !r3.sel.remove(&i) { r3.sel.insert(i); r3.sel_last = Some(i); } } else { r3.sel.clear(); r3.sel.insert(i); r3.sel_last = Some(i); } }
+                        Some(i) if back.is_some() => { r3.sel = back.unwrap().1; r3.sel_last = Some(i); }
+                        Some(i) => {
+                            if !pr.ctrl && r3.sel.len() > 1 && r3.sel.contains(&i) { r3.sel_before = Some((i, r3.sel.clone(), stamp.0, stamp.1)); }
+                             if pr.ctrl { if !r3.sel.remove(&i) { r3.sel.insert(i); r3.sel_last = Some(i); } } else { r3.sel.clear(); r3.sel.insert(i); r3.sel_last = Some(i); } }
                         None => { if !pr.ctrl { r3.sel.clear(); } }
                     }
                 }
@@ -2762,6 +2840,13 @@ mod viewport_tests {
     use super::*;
 
     #[test]
+    fn sky_dome_is_drawn_before_everything_inside_it() {
+        let (dome, inner, far, near) = (blend_order(300., 19_500.), blend_order(300., 15_000.), blend_order(5000., 90.), blend_order(200., 90.));
+        assert!(dome < inner && inner < far && far < near);
+        assert_eq!(blend_order(1020., 50.), blend_order(1050., 50.));
+    }
+
+    #[test]
     fn fly_movement_and_surface_approach_are_bounded() {
         use egui::Key;
         let cam = Camera { pos: [0.; 3], yaw: 0., pitch: 0. };
@@ -2888,6 +2973,12 @@ mod viewport_tests {
         app.r3_load_cell(0, 1);
         while app.r3_pump() {}
         assert!(!app.r3.static_parts.is_empty());
+        // ландшафт, вода и заглушки: каждой вершине столько чисел, сколько читает видеокарта
+        for (id, part) in &app.r3.shared.lock().unwrap().parts_new {
+            assert_eq!(part.verts.len() % r3gl::VSTRIDE, 0, "part {id}");
+            assert_eq!(part.idx.iter().max().map(|&i| i as usize + 1), Some(part.verts.len() / r3gl::VSTRIDE), "part {id}");
+        }
+        assert!(!app.r3.water_parts.is_empty());
         let parts = app.r3.static_parts.clone();
         for _ in 0..12 {
             app.gen += 1;
@@ -2903,6 +2994,76 @@ mod viewport_tests {
         assert!(edge.iter().all(|v| v.p[2] > 6000.0));
         assert!(edge.iter().any(|v| v.p[2] > 6600.0));
         assert!(edge.chunks_exact(2).all(|line| line[0].p[..2] != line[1].p[..2]));
+    }
+
+    #[test]
+    fn neighbour_cells_keep_loaded_models_and_the_camera_waits_at_the_new_cell() {
+        use serde_json::json;
+        let mut app = super::super::audit_tests::app();
+        app.st.ext_radius = 1;
+        let cells: Vec<_> = [[0, 0], [1, 0], [40, 40]].into_iter().map(|grid| app.insert_value(*b"CELL", json!({
+            "type": "Cell", "flags": "", "name": "", "data": {"flags": "", "grid": grid}, "references": []
+        })).unwrap()).collect();
+        let over = |app: &App, x: f32| (app.r3.cam.pos[0] - (x * 8192. + 4096.)).abs() < 1.;
+        app.r3_load_cell(cells[0].0, cells[0].1);
+        assert!(app.r3.loading && over(&app, 0.));
+        let model = app.r3.model_for("Meshes\\zz.nif".into());
+        while app.r3_pump() {}
+        app.r3_load_cell(cells[1].0, cells[1].1);
+        assert!(over(&app, 1.) && app.r3.model_ix.get("meshes\\zz.nif") == Some(&model));
+        // камеру подвинули до конца загрузки: она остаётся где поставили
+        app.r3.cam.pos[0] = 77.;
+        while app.r3_pump() {}
+        assert_eq!(app.r3.cam.pos[0], 77.);
+        app.r3_load_cell(cells[2].0, cells[2].1);
+        assert!(over(&app, 40.) && app.r3.model_ix.is_empty());
+    }
+
+    #[test]
+    fn textures_are_decoded_in_background_for_the_current_scene_only() {
+        let mut r3 = R3::default();
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; tga[12] = 2; tga[14] = 1; tga[16] = 32;
+        tga.extend([0, 0, 255, 255, 255, 0, 0, 255]);
+        let wait = |r3: &R3| for _ in 0..400 {
+            if r3.shared.lock().unwrap().tex_wait == 0 { return; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        r3gl::decode(&r3.shared, 1, "a.tga".into(), tga.clone());
+        r3.reset_scene();
+        r3gl::decode(&r3.shared, 2, "b.tga".into(), tga);
+        r3gl::decode(&r3.shared, 3, "c.dds".into(), b"broken".to_vec());
+        wait(&r3);
+        let s = r3.shared.lock().unwrap();
+        assert_eq!(s.tex_wait, 0);
+        assert_eq!(s.tex_new.iter().map(|(id, t)| (*id, t.w, t.h)).collect::<Vec<_>>(), [(2, 2, 1)]);
+        assert_eq!((s.tex_bytes, s.tex_bad.as_slice()), (8, &[(3, "c.dds".to_string())][..]));
+    }
+
+    /// MFRCS_TEST_ROOT — папка с Data Files, MFRCS_TEST_PLUGIN — плагин, MFRCS_TEST_CELL — «x,y»
+    #[test]
+    #[ignore = "requires local game data"]
+    fn exterior_load_time() {
+        let env = |n: &str| std::env::var(n).unwrap();
+        let root = std::path::PathBuf::from(env("MFRCS_TEST_ROOT"));
+        let mut app = super::super::audit_tests::app();
+        app.assets = super::super::assets::Assets::new(root.clone());
+        app.files = vec![PluginFile::open(&root.join("Data Files").join(env("MFRCS_TEST_PLUGIN")).display().to_string(), None).unwrap()];
+        app.rebuild();
+        app.st.ext_radius = 2;
+        let (f, r) = app.r3_cell_winner(&CellKey::Ext(env("MFRCS_TEST_CELL"))).unwrap();
+        for _ in 0..2 {
+            app.r3.reset_scene();
+            app.r3.cell = None;
+            let t = Instant::now();
+            app.r3_load_cell(f, r);
+            let refs = t.elapsed();
+            let mut longest = 0;
+            loop { let p = Instant::now(); let more = app.r3_pump(); longest = longest.max(p.elapsed().as_millis()); if !more { break; } }
+            let models = t.elapsed();
+            while { let mut s = app.r3.shared.lock().unwrap(); s.tex_new.clear(); s.tex_bytes = 0; s.tex_wait > 0 } { std::thread::sleep(std::time::Duration::from_millis(2)); }
+            eprintln!("objects {} models {} textures {}: refs {refs:?}, models {models:?}, longest step {longest} ms, textures {:?}", app.r3.insts.len(), app.r3.models.len(), app.r3.next_tex, t.elapsed());
+        }
     }
 }
 
@@ -3041,11 +3202,11 @@ mod drop_audit {
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 650.));
-        let mut time = 0.;
-        let mut frame = |app: &mut App, events| {
-            time += 0.35;
+        let time = std::cell::Cell::new(0.);
+        let frame_at = |app: &mut App, dt: f64, events| {
+            time.set(time.get() + dt);
             let _ = ctx.run(RawInput {
-                screen_rect: Some(screen), time: Some(time), focused: true, events,
+                screen_rect: Some(screen), time: Some(time.get()), focused: true, events,
                 ..Default::default()
             }, |ctx| {
                 app.global_keys(ctx, true);
@@ -3054,6 +3215,7 @@ mod drop_audit {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| app.render_window(ui));
             });
         };
+        let mut frame = |app: &mut App, events: Vec<Event>| frame_at(app, 0.35, events);
         let button = |pos, button, pressed| Event::PointerButton {
             pos, button, pressed, modifiers: Modifiers::NONE,
         };
@@ -3101,6 +3263,21 @@ mod drop_audit {
         frame(&mut app, vec![button(start, PointerButton::Primary, true)]);
         frame(&mut app, vec![button(start, PointerButton::Primary, false)]);
         assert_eq!(app.r3.insts[app.r3.sel_last.unwrap()].num, source);
+        // двойной щелчок по одному из выбранных объектов открывает форму и не сбрасывает остальных
+        let both: BTreeSet<usize> = app.r3.insts.iter().enumerate().filter(|(_, s)| s.num == source || s.num == rock).map(|(i, _)| i).collect();
+        assert!(both.len() >= 2);
+        app.r3.sel = both.clone();
+        frame_at(&mut app, 2.0, vec![]);
+        for step in [true, false, true, false] { frame_at(&mut app, 0.05, vec![button(start, PointerButton::Primary, step)]); }
+        assert_eq!(app.r3.sel, both);
+        assert!(app.pending.len() + app.dlgs.len() > 0);
+        app.pending.clear();
+        app.dlgs.clear();
+        // а одиночный щелчок по-прежнему оставляет выбранным только его
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![button(start, PointerButton::Primary, true)]);
+        frame(&mut app, vec![button(start, PointerButton::Primary, false)]);
+        assert_eq!(app.r3.sel_refs().len(), 1);
         frame(&mut app, vec![Event::Copy]);
         paste(&mut app, &mut frame);
         assert_eq!(app.r3.insts[app.r3.sel_last.unwrap()].num, moved_marker);

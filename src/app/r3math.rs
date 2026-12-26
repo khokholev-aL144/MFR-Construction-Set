@@ -75,12 +75,6 @@ pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> M4 {
     m
 }
 
-pub fn look_at(eye: V3, target: V3, up: V3) -> M4 {
-    let f = norm(sub(target, eye));
-    let s = norm(cross(f, up));
-    let u = cross(s, f);
-    [s[0], u[0], -f[0], 0., s[1], u[1], -f[1], 0., s[2], u[2], -f[2], 0., -dot(s, eye), -dot(u, eye), dot(f, eye), 1.]
-}
 
 /// вид по готовому направлению взгляда: eye + fwd в f32 терял точность в экстерьере (координаты ~1e5, шаг 0.016) и вид дрожал при вращении
 pub fn look_dir(eye: V3, f: V3, up: V3) -> M4 {
@@ -187,15 +181,6 @@ pub fn ray_plane(o: V3, d: V3, p0: V3, n: V3) -> Option<f32> {
     if t > 0.0 { Some(t) } else { None }
 }
 
-/// ближайшая к лучу точка прямой (p0, dir): параметр вдоль прямой
-pub fn line_param_near_ray(o: V3, d: V3, p0: V3, dir: V3) -> Option<f32> {
-    let w = sub(p0, o);
-    let (a, b, c) = (dot(dir, dir), dot(dir, d), dot(d, d));
-    let (dd, e) = (dot(dir, w), dot(d, w));
-    let den = a * c - b * b;
-    if den.abs() < 1e-9 { return None; }
-    Some((b * e - c * dd) / den)
-}
 
 /// углы объекта Morrowind из матрицы поворота (обратное к rot_xyz): R = Rx(-x)·Ry(-y)·Rz(-z)
 pub fn euler_from_rot(m: &M4) -> V3 {

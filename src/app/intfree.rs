@@ -4,7 +4,7 @@
 //! переводят сборку на следующий уровень.
 
 use super::interior::*;
-use super::r3math::V3;
+use super::r3math::{obj_matrix, xform_point, V3};
 use std::collections::HashMap;
 
 /// шаг сетки столбцов для проверки пересечений
@@ -40,6 +40,8 @@ impl FreePiece {
         let (lo, hi) = self.sockets.iter().fold((f32::MAX, f32::MIN), |a, s| (a.0.min(s.floor), a.1.max(s.floor)));
         self.sockets.len() >= 2 && hi - lo >= STAIR_DROP
     }
+    /// камера, снятая с игры (`add_chambers`)
+    pub fn chamber(&self) -> bool { self.size == (0, 0) && !self.parts.is_empty() }
 }
 
 /// столбцы, которые занимает геометрия после поворота на q четвертей
@@ -56,7 +58,7 @@ fn columns(g: &Geom, q: usize) -> Vec<(i32, i32, f32, f32)> {
         e.0 = e.0.min(z0);
         e.1 = e.1.max(z1);
     };
-    for t in &g.tris {
+    for t in g.tris.iter() {
         let p = [rot_cw(t[0], q), rot_cw(t[1], q), rot_cw(t[2], q)];
         let z0 = p[0][2].min(p[1][2]).min(p[2][2]);
         let z1 = p[0][2].max(p[1][2]).max(p[2][2]);
@@ -404,6 +406,53 @@ pub struct FreeParams { pub count: usize, pub levels: usize, pub branch: f32, pu
     /// залы из плиток: размер зала-комнаты (ш, д) и сторона залов подземелья от и до; 0 — любые
     pub room_size: [usize; 4] }
 
+/// стык: (деталь, проём) → (соседняя деталь, её проём, сдвиг, поворот)
+type Joint = ((usize, usize), (usize, usize, V3, usize));
+
+/// составная деталь номер `k` из плиток (номер детали, сдвиг, поворот) с проёмами `mouths` (плитка, сдвиг, поворот, её
+/// проём) и её стыки в обе стороны: они берутся у плиток, соседи — только те, что допускает `with`
+fn compose(pieces: &[FreePiece], joints: &Joints, tiles: &[(usize, V3, usize)], mouths: &[(usize, V3, usize, usize)], k: usize, with: &dyn Fn(usize) -> bool) -> (FreePiece, Vec<Joint>) {
+    let mut sockets = vec![];
+    let mut my_j: Vec<Joint> = vec![];
+    for &(ti, pos, q, si) in mouths {
+        let r = rot_socket(&pieces[ti].sockets[si], q);
+        let cs = sockets.len();
+        sockets.push(Socket { side: r.side, pos: [r.pos[0] + pos[0], r.pos[1] + pos[1]], width: r.width, floor: r.floor + pos[2] });
+        for &(nb, nbs, off, dq) in joints.m.get(&(ti, si)).into_iter().flatten().filter(|x| with(x.0)) {
+            let o = rot_cw(off, q);
+            my_j.push(((k, cs), (nb, nbs, [o[0] + pos[0], o[1] + pos[1], o[2] + pos[2]], (q + dq) % 4)));
+            // обратный стык: где встаёт зал, если плитка стоит у соседа в `off2` с поворотом `dq2`
+            for &(t2, ts2, off2, dq2) in joints.m.get(&(nb, nbs)).into_iter().flatten() {
+                if t2 != ti || ts2 != si { continue; }
+                let cq = (dq2 + 4 - q) % 4;
+                let p0 = rot_cw(pos, cq);
+                my_j.push(((nb, nbs), (k, cs, [off2[0] - p0[0], off2[1] - p0[1], off2[2] - p0[2]], cq)));
+            }
+        }
+    }
+    // габарит, столбцы и пол — из плиток
+    let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut cols: [Vec<(i32, i32, f32, f32)>; 4] = Default::default();
+    let mut floor = vec![];
+    for &(ti, pos, q) in tiles {
+        let pc = &pieces[ti];
+        let (a, b) = (rot_cw(pc.min, q), rot_cw(pc.max, q));
+        for kk in 0..3 { mn[kk] = mn[kk].min(a[kk].min(b[kk]) + pos[kk]); mx[kk] = mx[kk].max(a[kk].max(b[kk]) + pos[kk]); }
+        for (cq, c) in cols.iter_mut().enumerate() {
+            let pp = rot_cw(pos, cq);
+            let (ox, oy) = ((pp[0] / COL).round() as i32, (pp[1] / COL).round() as i32);
+            c.extend(pc.cols[(q + cq) % 4].iter().map(|x| (x.0 + ox, x.1 + oy, x.2 + pp[2], x.3 + pp[2])));
+        }
+        for f in &pc.floor {
+            let c = rot_cw([(f.0 as f32 + 0.5) * FLOOR_CELL, (f.1 as f32 + 0.5) * FLOOR_CELL, f.2], q);
+            floor.push((((c[0] + pos[0]) / FLOOR_CELL).floor() as i32, ((c[1] + pos[1]) / FLOOR_CELL).floor() as i32, c[2] + pos[2]));
+        }
+    }
+    for c in cols.iter_mut() { c.sort_by_key(|x| (x.0, x.1)); }
+    let parts = tiles.iter().map(|&(i, pos, q)| (pieces[i].id.clone(), pos, q)).collect();
+    (FreePiece { id: String::new(), sockets, min: mn, max: mx, cols, floor, with: vec![], weight: 2.0, parts, size: (0, 0), part_only: false }, my_j)
+}
+
 /// залы из плиток (`tiles` стиля): составные детали W×H (сторона 3–5 вдоль дверей, 2–5 поперёк) с дверью посередине
 /// южного края, с ней и северной, с ней и восточной. Плитки встают по стыкам из игры (шаг набора), стыки дверей
 /// зала берутся у плиток с дверью. Сами плитки после этого в сборку по одной не идут
@@ -432,7 +481,7 @@ pub fn add_tile_rooms(kit: &KitDef, pieces: &mut Vec<FreePiece>, joints: &mut Jo
     let st = ts.step;
     let base = pieces.len();
     let mut added: Vec<FreePiece> = vec![];
-    let mut new_j: Vec<((usize, usize), (usize, usize, V3, usize))> = vec![];
+    let mut new_j: Vec<Joint> = vec![];
     for w in 3..=6usize {
         for h in 2..=6usize {
             for v in 0..3 {
@@ -495,55 +544,121 @@ pub fn add_tile_rooms(kit: &KitDef, pieces: &mut Vec<FreePiece>, joints: &mut Jo
                 if !ok { continue; }
                 tiles.extend(door_tiles.iter().map(|d| (d.0, d.1, d.2)));
                 // проёмы зала — наружные проёмы плиток с дверью; стыки — от этих плиток
-                let k = base + added.len();
-                let mut sockets = vec![];
-                let mut my_j: Vec<((usize, usize), (usize, usize, V3, usize))> = vec![];
-                for &(ti, pos, q, side) in &door_tiles {
-                    for (si, s) in pieces[ti].sockets.iter().enumerate() {
-                        let r = rot_socket(s, q);
-                        if r.side != side || door_sock(pieces, ti) != Some(si) { continue; }
-                        let cs = sockets.len();
-                        sockets.push(Socket { side: r.side, pos: [r.pos[0] + pos[0], r.pos[1] + pos[1]], width: r.width, floor: r.floor + pos[2] });
-                        for &(nb, nbs, off, dq) in joints.m.get(&(ti, si)).into_iter().flatten() {
-                            let o = rot_cw(off, q);
-                            my_j.push(((k, cs), (nb, nbs, [o[0] + pos[0], o[1] + pos[1], o[2] + pos[2]], (q + dq) % 4)));
-                            // обратный стык: где встаёт зал, если плитка стоит у соседа в `off2` с поворотом `dq2`
-                            for &(t2, ts2, off2, dq2) in joints.m.get(&(nb, nbs)).into_iter().flatten() {
-                                if t2 != ti || ts2 != si { continue; }
-                                let cq = (dq2 + 4 - q) % 4;
-                                let p0 = rot_cw(pos, cq);
-                                my_j.push(((nb, nbs), (k, cs, [off2[0] - p0[0], off2[1] - p0[1], off2[2] - p0[2]], cq)));
-                            }
-                        }
-                    }
-                }
-                if sockets.len() != sides_v.len() { continue; }
+                let mouths: Vec<(usize, V3, usize, usize)> = door_tiles.iter().flat_map(|&(ti, pos, q, side)| {
+                    let ds = door_sock(pieces, ti).filter(|&si| rot_socket(&pieces[ti].sockets[si], q).side == side);
+                    ds.map(|si| (ti, pos, q, si))
+                }).collect();
+                if mouths.len() != sides_v.len() { continue; }
+                let (mut pc, my_j) = compose(pieces, joints, &tiles, &mouths, base + added.len(), &|_| true);
                 new_j.extend(my_j);
-                // габарит, столбцы и пол — из плиток
-                let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
-                let mut cols: [Vec<(i32, i32, f32, f32)>; 4] = Default::default();
-                let mut floor = vec![];
-                for &(ti, pos, q) in &tiles {
-                    let pc = &pieces[ti];
-                    let (a, b) = (rot_cw(pc.min, q), rot_cw(pc.max, q));
-                    for kk in 0..3 { mn[kk] = mn[kk].min(a[kk].min(b[kk]) + pos[kk]); mx[kk] = mx[kk].max(a[kk].max(b[kk]) + pos[kk]); }
-                    for (cq, c) in cols.iter_mut().enumerate() {
-                        let pp = rot_cw(pos, cq);
-                        let (ox, oy) = ((pp[0] / COL).round() as i32, (pp[1] / COL).round() as i32);
-                        c.extend(pc.cols[(q + cq) % 4].iter().map(|x| (x.0 + ox, x.1 + oy, x.2 + pp[2], x.3 + pp[2])));
-                    }
-                    for f in &pc.floor {
-                        let c = rot_cw([(f.0 as f32 + 0.5) * FLOOR_CELL, (f.1 as f32 + 0.5) * FLOOR_CELL, f.2], q);
-                        floor.push((((c[0] + pos[0]) / FLOOR_CELL).floor() as i32, ((c[1] + pos[1]) / FLOOR_CELL).floor() as i32, c[2] + pos[2]));
-                    }
-                }
-                for c in cols.iter_mut() { c.sort_by_key(|x| (x.0, x.1)); }
-                added.push(FreePiece { id: format!("tiles_{w}x{h}_{v}"), sockets, min: mn, max: mx, cols, floor, with: vec![], weight: 2.0, parts, size: (w, h), part_only: false });
+                pc.id = format!("tiles_{w}x{h}_{v}");
+                pc.parts = parts;
+                pc.size = (w, h);
+                added.push(pc);
             }
         }
     }
     pieces.extend(added);
     for (key, val) in new_j { joints.m.entry(key).or_default().push(val); }
+}
+
+/// камеры (`chambers` стиля): залы, сложенные в пещерах игры из угловых, стенных и средних плиток, снимаются целиком —
+/// каждая становится составной деталью, проёмы которой — входы, где в игре стыкуется обычный ход. Камера годится, если
+/// закрыта со всех сторон. По умолчанию такие детали выключены (`part_only`): их включает тема (`theme_chambers`)
+pub fn add_chambers(kit: &KitDef, pieces: &mut Vec<FreePiece>, joints: &mut Joints, cells: &[Vec<SeenRef>]) {
+    if kit.chambers.is_empty() { return; }
+    let tile: Vec<bool> = pieces.iter().map(|p| p.parts.is_empty() && kit.chambers.iter().any(|x| pat_match(x, &p.id))).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Vec<Vec<(usize, V3, usize)>> = vec![];
+    for c in joint_cells(kit, pieces, cells) {
+        let rm: Vec<(usize, V3, usize)> = c.into_iter().filter(|t| tile[t.0]).collect();
+        let bx: Vec<(V3, V3)> = rm.iter().map(|&(i, pos, q)| {
+            let (a, b) = (rot_cw(pieces[i].min, q), rot_cw(pieces[i].max, q));
+            (std::array::from_fn(|k| a[k].min(b[k]) + pos[k]), std::array::from_fn(|k| a[k].max(b[k]) + pos[k]))
+        }).collect();
+        let next = |u: usize, v: usize| {
+            let ov: V3 = std::array::from_fn(|k| bx[u].1[k].min(bx[v].1[k]) - bx[u].0[k].max(bx[v].0[k]));
+            ov[2] > 32.0 && ov[0].min(ov[1]) > -8.0 && ov[0].max(ov[1]) > 96.0
+        };
+        let mut done = vec![false; rm.len()];
+        for first in 0..rm.len() {
+            if done[first] { continue; }
+            done[first] = true;
+            let mut g = vec![first];
+            let mut at = 0;
+            while at < g.len() {
+                let u = g[at];
+                at += 1;
+                for v in 0..rm.len() { if !done[v] && next(u, v) { done[v] = true; g.push(v); } }
+            }
+            // огромные залы в сборку не помещаются
+            if !(2..=24).contains(&g.len()) { continue; }
+            // одна и та же камера в разных ячейках и поворотах — один раз
+            let form = (0..4).map(|q| {
+                let mut v: Vec<(usize, [i32; 3], usize)> = g.iter().map(|&n| { let p = rot_cw(rm[n].1, q); (rm[n].0, p.map(|x| x.round() as i32), (rm[n].2 + q) % 4) }).collect();
+                v.sort();
+                let o = v[0].1;
+                for x in v.iter_mut() { for k in 0..3 { x.1[k] -= o[k]; } }
+                v.dedup();
+                v
+            }).min().unwrap_or_default();
+            if form.len() >= 2 && seen.insert(form.clone()) { found.push(form.into_iter().map(|(i, p, q)| (i, p.map(|x| x as f32), q)).collect()); }
+        }
+    }
+    let base = pieces.len();
+    let mut added = vec![];
+    let mut new_j = vec![];
+    let hall = |nb: usize| !tile.get(nb).copied().unwrap_or(false) && pieces[nb].parts.is_empty();
+    'found: for tiles in found {
+        let bx: Vec<(V3, V3)> = tiles.iter().map(|&(i, pos, q)| {
+            let (a, b) = (rot_cw(pieces[i].min, q), rot_cw(pieces[i].max, q));
+            (std::array::from_fn(|k| a[k].min(b[k]) + pos[k]), std::array::from_fn(|k| a[k].max(b[k]) + pos[k]))
+        }).collect();
+        let mut mouths = vec![];
+        for (n, &(ti, pos, q)) in tiles.iter().enumerate() {
+            for (si, s) in pieces[ti].sockets.iter().enumerate() {
+                let r = rot_socket(s, q);
+                let (dx, dy) = (DIRS[r.side].0 as f32, DIRS[r.side].1 as f32);
+                // за проёмом стоит другая плитка камеры — это её середина, а не вход
+                let inner = [-0.3f32, 0.0, 0.3].iter().filter(|t| {
+                    let (x, y, z) = (pos[0] + r.pos[0] + dx * 40.0 + dy * *t * r.width, pos[1] + r.pos[1] + dy * 40.0 + dx * *t * r.width, pos[2] + r.floor + 60.0);
+                    bx.iter().enumerate().any(|(m, b)| m != n && x > b.0[0] && x < b.1[0] && y > b.0[1] && y < b.1[1] && z > b.0[2] && z < b.1[2])
+                }).count();
+                if inner >= 2 { continue; }
+                // открытый край, к которому в игре обычный ход не пристыковывают, — дыра
+                if !joints.m.get(&(ti, si)).is_some_and(|v| v.iter().any(|x| hall(x.0))) { continue 'found; }
+                mouths.push((ti, pos, q, si));
+            }
+        }
+        if mouths.is_empty() { continue; }
+        let k = base + added.len();
+        let (mut pc, j) = compose(pieces, joints, &tiles, &mouths, k, &hall);
+        pc.id = format!("chamber_{}_{}", added.len(), tiles.len());
+        pc.part_only = true;
+        added.push(pc);
+        new_j.extend(j);
+    }
+    pieces.extend(added);
+    for (key, val) in new_j { joints.m.entry(key).or_default().push(val); }
+}
+
+/// детали для темы: просторные залы чаще (`theme_halls`), камеры включены (`theme_chambers` — их доля среди выбираемых).
+/// None — годятся как есть
+pub fn themed_pieces(kit: &KitDef, theme: usize, pieces: &[FreePiece]) -> Option<Vec<FreePiece>> {
+    let (halls, share) = (kit.halls_of(theme), kit.chambers_of(theme));
+    if halls == 1.0 && share <= 0.0 { return None; }
+    let mut v = pieces.to_vec();
+    if halls != 1.0 { for p in v.iter_mut().filter(|p| p.floor.len() >= 260) { p.weight *= halls; } }
+    if share > 0.0 {
+        // тупиковые камеры — среди тупиков, проходные — среди ходов
+        for one in [true, false] {
+            let all: f32 = v.iter().filter(|p| !p.part_only && (p.sockets.len() == 1) == one).map(|p| p.weight).sum();
+            let mine = |p: &FreePiece| p.chamber() && (p.sockets.len() == 1) == one;
+            let n = v.iter().filter(|p| mine(p)).count().max(1) as f32;
+            for p in v.iter_mut().filter(|p| mine(p)) { p.part_only = false; p.weight = all * share / n; }
+        }
+    }
+    Some(v)
 }
 
 /// детали-комнаты стиля: по `rooms` из стиля, иначе четверть деталей с самым большим полом
@@ -566,7 +681,7 @@ pub fn free_generate(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit:
     let usable = |i: usize| !pieces[i].part_only && size_ok(i) && (joints.is_empty() || (0..pieces[i].sockets.len()).all(|s| joints.m.contains_key(&(i, s))));
     let stairs: Vec<usize> = (0..pieces.len()).filter(|&i| usable(i) && pieces[i].is_stair()).collect();
     // многоярусный сам по себе стиль: пандусы — обычные детали своего уровня
-    let flat: Vec<usize> = (0..pieces.len()).filter(|&i| usable(i) && (kit.one_level || !pieces[i].is_stair()) && pieces[i].sockets.len() >= 2).collect();
+    let flat: Vec<usize> = (0..pieces.len()).filter(|&i| usable(i) && (kit.one_level || kit.slopes || !pieces[i].is_stair()) && pieces[i].sockets.len() >= 2).collect();
     let caps: Vec<usize> = (0..pieces.len()).filter(|&i| usable(i) && !pieces[i].is_stair() && pieces[i].sockets.len() == 1).collect();
     if flat.is_empty() { return Err("shape".into()); }
     let levels = p.levels.clamp(1, 10);
@@ -617,14 +732,16 @@ pub fn free_generate(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit:
     // из нескольких удачных сборок — та, где меньше всего заглушек (заглушка — проём, закрытый рамой, а не стена)
     let mut best: Option<FreePlan> = None;
     let mut good = 0;
+    // тема с камерами: сборка без единой камеры — только если иначе не вышло
+    let want = flat.iter().chain(&caps).any(|&i| pieces[i].chamber());
     for _attempt in 0..tries {
         match try_build(p, pieces, joints, kit, &stairs, &flat, &caps, &starts, count, levels, door_levels, &mut rng) {
             Ok(plan) => {
                 good += 1;
                 // заглушка на проёме, который без щели не закрыть, — как десять обычных
-                let score = |pl: &FreePlan| pl.plugs.len() + 10 * pl.plugs.iter().filter(|&&(a, s)| joints.unsealed.contains(&(pl.placed[a].piece, s))).count();
+                let score = |pl: &FreePlan| pl.plugs.len() + 10 * pl.plugs.iter().filter(|&&(a, s)| joints.unsealed.contains(&(pl.placed[a].piece, s))).count() + if want && !pl.alive().any(|(_, x)| pieces[x.piece].chamber()) { 1000 } else { 0 };
                 if best.as_ref().is_none_or(|b| score(&plan) < score(b)) { best = Some(plan); }
-                if best.as_ref().is_some_and(|b| b.plugs.is_empty()) || good >= 24 { break; }
+                if best.as_ref().is_some_and(|b| score(b) == 0) || good >= 24 { break; }
             }
             Err(e) => last = e,
         }
@@ -712,7 +829,11 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
     start_level(&mut plan, &mut occ, &mut open, rng, 0);
     per_level[0] = 1;
     let mut fails = 0;
-    let total = |plan: &FreePlan| plan.placed.iter().filter(|p| !p.removed).count();
+    // камера идёт за несколько деталей: иначе шахта вырастает вдвое против заказанного
+    let total = |plan: &FreePlan| plan.alive().map(|(_, x)| if pieces[x.piece].chamber() { (pieces[x.piece].parts.len() / 3).max(1) } else { 1 }).sum::<usize>();
+    // камер — одна на дюжину деталей: каждая сама из дюжины плиток
+    let chambers = |plan: &FreePlan| plan.alive().filter(|(_, x)| pieces[x.piece].chamber()).count();
+    let most = (count / 12).max(1);
     while total(&plan) < count && fails < 300 {
         let here: Vec<usize> = (0..open.len()).filter(|&i| open[i].level == cur).collect();
         if here.is_empty() { break; }
@@ -740,6 +861,7 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
         let near_end = total(&plan) + 2 >= count;
         let mut pool: Vec<usize> = if need_down { stairs.to_vec() } else { flat.to_vec() };
         if !need_down && (near_end || rng.chance(p.dead_ends * 0.4)) { pool.extend(caps.iter().copied().filter(|&c| !is_exit(c) || exits_left > 0)); }
+        if chambers(&plan) >= most { pool.retain(|&pi| !pieces[pi].chamber()); }
         // случайный порядок с учётом веса: частые в игре детали берутся чаще
         let mut keyed: Vec<(f32, usize)> = pool.iter().map(|&pi| (rng.unit().powf(1.0 / pieces[pi].weight.max(0.01)), pi)).collect();
         keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -748,6 +870,11 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
         'try_pieces: for &pi in &pool {
             let mut opts = fits_at(pieces, joints, &plan.placed[o.at], o.sock, pi);
             rng.shuffle(&mut opts);
+            // пещера идёт вниз: у наклонной детали чаще берётся поворот, при котором вход выше выхода
+            if kit.slopes && rng.chance(kit.descend) {
+                let rise = |ti: usize| pieces[pi].sockets.iter().enumerate().filter(|x| x.0 != ti).map(|x| x.1.floor).fold(f32::MAX, f32::min) - pieces[pi].sockets[ti].floor;
+                opts.sort_by(|a, b| rise(a.2).total_cmp(&rise(b.2)));
+            }
             for (q, pos, ti) in opts {
                 let entry_floor = pieces[pi].sockets[ti].floor;
                 // лестница: входим верхним проёмом, выходим нижним
@@ -762,7 +889,7 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
                     let tmp = FPlace { piece: pi, q, pos, level: cur, parent: None, entry: None, removed: false };
                     let ok = (0..pieces[pi].sockets.len()).filter(|&si| si != ti).all(|si| {
                         let ws = world_socket(pieces, &tmp, si);
-                        caps.iter().any(|&ci| fits_at(pieces, joints, &tmp, si, ci).into_iter().any(|(cq, cp, _)| {
+                        caps.iter().filter(|&&ci| pieces[ci].parts.is_empty()).any(|&ci| fits_at(pieces, joints, &tmp, si, ci).into_iter().any(|(cq, cp, _)| {
                             let cn = Occ::cells(&pieces[ci], cq, cp).count();
                             occ.clashes(&pieces[ci], cq, cp, Some((k, &ws))) <= clash_tol(kit, cn)
                         }))
@@ -778,7 +905,7 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
                     if si == ti { continue; }
                     let d = x.floor - entry_floor;
                     if d <= -STAIR_DROP && need_down { open.push(Open { at: k, sock: si, level: cur + 1 }); went_down = true; }
-                    else if d.abs() < STAIR_DROP || kit.one_level { open.push(Open { at: k, sock: si, level: cur }); }
+                    else if d.abs() < STAIR_DROP || kit.one_level || kit.slopes { open.push(Open { at: k, sock: si, level: cur }); }
                     else { closing.push(Open { at: k, sock: si, level: cur }); }
                 }
                 per_level[cur] += 1;
@@ -800,7 +927,13 @@ fn try_build(p: &FreeParams, pieces: &[FreePiece], joints: &Joints, kit: &KitDef
         if plan.placed[o.at].removed { continue; }
         let s = world_socket(pieces, &plan.placed[o.at], o.sock);
         let mut pool: Vec<usize> = caps.iter().copied().filter(|&c| !is_exit(c) || exits_left > 0).collect();
-        rng.shuffle(&mut pool);
+        if chambers(&plan) >= most { pool.retain(|&pi| !pieces[pi].chamber()); }
+        // тупики — с той же частотой, что в игре
+        if kit.slopes {
+            let mut keyed: Vec<(f32, usize)> = pool.iter().map(|&pi| (rng.unit().powf(1.0 / pieces[pi].weight.max(0.01)), pi)).collect();
+            keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
+            pool = keyed.into_iter().map(|k| k.1).collect();
+        } else { rng.shuffle(&mut pool); }
         // сначала обычные тупики, выход — только если больше нечем
         pool.sort_by_key(|&c| is_exit(c));
         let mut done = false;
@@ -857,7 +990,7 @@ pub fn free_build(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin: V
         if !pc.parts.is_empty() { continue; }
         out.push(Place { id: pc.id.clone(), pos: at(p.pos), rot: [0.0, 0.0, quarter_rad(p.q)], sc: 1.0, kind: PlaceKind::Piece, dest: None, grp: 0 });
         for w in &pc.with { out.push(Place { id: w.clone(), pos: at(p.pos), rot: [0.0, 0.0, quarter_rad(p.q)], sc: 1.0, kind: PlaceKind::Piece, dest: None, grp: 0 }); }
-        for (id, off, fq) in kit.fixed_of(&pc.id).into_iter().flatten() {
+        for (id, off, fq) in kit.fixed_of(&pc.id).into_iter().flatten().chain(kit.mount.iter().filter(|m| pat_match(&m.0, &pc.id)).flat_map(|m| m.1.iter())) {
             let o = rot_cw(*off, p.q);
             let kind = if id.contains("door") && !id.contains("jamb") { PlaceKind::Door } else { PlaceKind::Jamb };
             out.push(Place { id: id.clone(), pos: at([p.pos[0] + o[0], p.pos[1] + o[1], p.pos[2] + o[2]]), rot: [0.0, 0.0, quarter_rad((p.q + fq) % 4)], sc: 1.0, kind, dest: None, grp: 0 });
@@ -920,7 +1053,6 @@ pub fn free_build(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin: V
     out
 }
 
-/// россыпь (`scatter` стиля): у стен — на клетках пола у края, со случайным поворотом; плотность обстановки
 /// середина залов из плиток (`center`): очаг посередине плиток `bare`, не в каждом зале
 pub fn free_centers(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin: V3, seed: u64) -> Vec<Place> {
     let mut rng = Rng::new(seed ^ 0xCE47);
@@ -942,19 +1074,25 @@ pub fn free_centers(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin:
     out
 }
 
-/// множит число. Свои группы: врезаться в обстановку не дают проверки settle
-pub fn free_scatter(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin: V3, density: f32, seed: u64) -> Vec<Place> {
-    let mut out = vec![];
-    if kit.scatter.is_empty() { return out; }
+/// россыпь (`scatter` стиля или темы): у стен — на клетках пола у края, со случайным поворотом; плотность обстановки
+/// множит число. Свои группы: врезаться в обстановку не дают проверки settle, а друг в друга — радиусы моделей
+pub fn free_scatter(plan: &FreePlan, pieces: &[FreePiece], scatter: &[(Vec<String>, f32)], models: &HashMap<String, Geom>, origin: V3, density: f32, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    if scatter.is_empty() { return out; }
+    let radius = |id: &str, sc: f32| models.get(id).filter(|g| !g.is_empty()).map_or(16.0, |g| (g.max[0] - g.min[0]).max(g.max[1] - g.min[1]) * 0.5 * sc);
+    let mut at: Vec<(V3, f32)> = vec![];
     let mut rng = Rng::new(seed ^ 0x5CA7);
     for (n, (_, p)) in plan.alive().enumerate() {
         let pc = &pieces[p.piece];
         let cells: std::collections::HashSet<(i32, i32)> = pc.floor.iter().map(|c| (c.0, c.1)).collect();
+        // круче 45° ничего не растёт
+        let high: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+        let steep = |c: &(i32, i32, f32)| [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|d| high.get(&(c.0 + d.0, c.1 + d.1)).is_some_and(|z| (z - c.2).abs() > FLOOR_CELL));
         // край пола у стены, не в проёме
         let in_gap = |c: &(i32, i32, f32)| { let (x, y) = ((c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL); pc.sockets.iter().any(|s| (s.pos[0] - x).hypot(s.pos[1] - y) < s.width * 0.5 + 64.0) };
-        let edge: Vec<&(i32, i32, f32)> = pc.floor.iter().filter(|c| !in_gap(c) && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|d| !cells.contains(&(c.0 + d.0, c.1 + d.1)))).collect();
+        let edge: Vec<&(i32, i32, f32)> = pc.floor.iter().filter(|c| !in_gap(c) && !steep(c) && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|d| !cells.contains(&(c.0 + d.0, c.1 + d.1)))).collect();
         if edge.is_empty() { continue; }
-        for (ids, per) in &kit.scatter {
+        for (ids, per) in scatter {
             if ids.is_empty() { continue; }
             let want = per * (0.5 + density) * (pc.floor.len() as f32 / 64.0).clamp(0.5, 3.0);
             let k = want.floor() as usize + usize::from(rng.chance(want.fract()));
@@ -964,14 +1102,736 @@ pub fn free_scatter(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, origin:
                 let c = edge[rng.below(edge.len())];
                 let fam = 1 + rng.below(3);
                 // семья — одна группа: грибы одной семьи могут касаться друг друга
-                let grp = 0x4000_0000 + (n as u32) * 64 + i as u32;
-                for _ in 0..fam.min(k - i) {
-                    let local = [(c.0 as f32 + 0.5) * FLOOR_CELL + rng.range(-12, 12) as f32, (c.1 as f32 + 0.5) * FLOOR_CELL + rng.range(-12, 12) as f32, c.2];
-                    let w = rot_cw(local, p.q);
-                    let id = ids[rng.below(ids.len())].clone();
-                    out.push(Place { id, pos: [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]], rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc: 0.8 + rng.unit() * 0.4, kind: PlaceKind::Decor, dest: None, grp });
+                let grp = LAST_GRP + (n as u32) * 64 + i as u32;
+                // семья — на соседних клетках у той же стены
+                let near: Vec<&&(i32, i32, f32)> = edge.iter().filter(|e| (e.0 - c.0).abs() <= 3 && (e.1 - c.1).abs() <= 3 && (e.2 - c.2).abs() < 48.0).collect();
+                for m in 0..fam.min(k - i) {
                     i += 1;
+                    let id = ids[rng.below(ids.len())].clone();
+                    let sc = 0.8 + rng.unit() * 0.4;
+                    let r = radius(&id, sc);
+                    // точка отсчёта модели бывает в середине ножки: на пол ставится низ
+                    let low = models.get(&id).filter(|g| !g.is_empty()).map_or(0.0, |g| g.min[2] * sc);
+                    for _ in 0..8 {
+                        let e = if m == 0 { c } else { *near[rng.below(near.len())] };
+                        let local = [(e.0 as f32 + 0.5) * FLOOR_CELL + rng.range(-12, 12) as f32, (e.1 as f32 + 0.5) * FLOOR_CELL + rng.range(-12, 12) as f32, e.2 - low];
+                        let w = rot_cw(local, p.q);
+                        let pos = [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]];
+                        if at.iter().any(|(q, s)| (q[0] - pos[0]).hypot(q[1] - pos[1]) < r + s && (q[2] - pos[2]).abs() < 128.0) { continue; }
+                        at.push((pos, r));
+                        out.push(Place { id, pos, rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc, kind: PlaceKind::Decor, dest: None, grp });
+                        break;
+                    }
                 }
+            }
+        }
+    }
+    out
+}
+
+/// то, что растёт и лежит по всему полу (`theme_meadow`): водоросли, ракушки, пузыри. Ставится последним, прямо на пол
+/// детали, поэтому проверка обстановки не нужна
+#[allow(clippy::too_many_arguments)]
+pub fn free_meadow(plan: &FreePlan, pieces: &[FreePiece], meadow: &[(Vec<String>, f32)], models: &HashMap<String, Geom>, places: &[Place], origin: V3, density: f32, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    let cells: usize = plan.alive().map(|(_, p)| pieces[p.piece].floor.len()).sum();
+    if meadow.is_empty() || cells == 0 { return out; }
+    let mean = cells as f32 / plan.alive().count() as f32;
+    let mut rng = Rng::new(seed ^ 0x6EAD0);
+    // камень занимает около половины своего габарита
+    let busy: Vec<(V3, V3)> = places.iter().filter(|p| p.kind == PlaceKind::Decor).filter_map(|p| models.get(&p.id).filter(|g| !g.is_empty()).map(|g| { let (a, b) = world_box(g, p.pos, p.rot, p.sc); let m = |k: usize| (b[k] - a[k]) * if k < 2 { 0.2 } else { 0.0 }; (std::array::from_fn(|k| a[k] + m(k)), std::array::from_fn(|k| b[k] - m(k))) })).collect();
+    let mut at: Vec<(V3, f32)> = vec![];
+    // сначала редкое и крупное (ракушки), водоросли — на оставшееся место
+    let mut order: Vec<usize> = (0..meadow.len()).collect();
+    order.sort_by(|a, b| meadow[*a].1.total_cmp(&meadow[*b].1));
+    for (n, (_, p)) in plan.alive().enumerate() {
+        let pc = &pieces[p.piece];
+        if pc.floor.is_empty() { continue; }
+        let high: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+        let slope = |c: &(i32, i32, f32)| [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().filter_map(|d| high.get(&(c.0 + d.0, c.1 + d.1))).map(|z| (z - c.2).abs()).fold(0.0, f32::max);
+        for &k in &order {
+            let (ids, per) = &meadow[k];
+            if ids.is_empty() { continue; }
+            let want = per * (0.5 + density) * pc.floor.len() as f32 / mean;
+            for _ in 0..want.floor() as usize + usize::from(rng.chance(want.fract())) {
+                let id = &ids[rng.below(ids.len())];
+                let g = models.get(id).filter(|g| !g.is_empty());
+                let plant = id.contains("plant") || id.contains("flora_");
+                for _ in 0..12 {
+                    let c = &pc.floor[rng.below(pc.floor.len())];
+                    let s = slope(c);
+                    if s > if plant { FLOOR_CELL * 1.5 } else { FLOOR_CELL * 0.4 } { continue; }
+                    // низ модели — чуть в грунте; свет без модели — над полом
+                    let z = g.map_or(180.0, |g| -g.min[2] - 2.0 - if plant { s * 0.5 } else { 0.0 });
+                    let w = rot_cw([(c.0 as f32 + rng.unit()) * FLOOR_CELL, (c.1 as f32 + rng.unit()) * FLOOR_CELL, c.2 + z], p.q);
+                    let pos: V3 = std::array::from_fn(|k| origin[k] + p.pos[k] + w[k]);
+                    let r = if g.is_none() { 0.0 } else if plant { 16.0 } else { 40.0 };
+                    let foot = pos[2] - z;
+                    if g.is_some() && (at.iter().any(|(q, s)| *s > 0.0 && (q[0] - pos[0]).hypot(q[1] - pos[1]) < (r + s).min(48.0) && (q[2] - foot).abs() < 96.0)
+                        || busy.iter().any(|b| (0..2).all(|k| pos[k] > b.0[k] - r * 0.5 && pos[k] < b.1[k] + r * 0.5) && foot < b.1[2] && foot > b.0[2] - 64.0)) { continue; }
+                    at.push(([pos[0], pos[1], foot], r));
+                    out.push(Place { id: id.clone(), pos, rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: FILL_GRP + n as u32 });
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// сколько деталей в плане, считая плитки камер
+fn tiles_in(plan: &FreePlan, pieces: &[FreePiece]) -> usize { plan.alive().map(|(_, p)| pieces[p.piece].parts.len().max(1)).sum() }
+
+/// кладки (`theme_nest`): 5–6 яиц кучкой у стены, над серединой — свечение. Как в шахтах игры: не в проходе, далеко друг
+/// от друга, чаще в камерах. При самой дальней от входа — существо (матка), если существа включены
+#[allow(clippy::too_many_arguments)]
+pub fn free_nests(plan: &FreePlan, pieces: &[FreePiece], nests: &[Nest], busy: &[(V3, V3)], models: &HashMap<String, Geom>, origin: V3, density: f32, creatures: bool, lights: bool, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    let mut rng = Rng::new(seed ^ 0x4E57);
+    for nest in nests {
+        let want = (nest.per * (0.5 + density) * tiles_in(plan, pieces) as f32).round() as usize;
+        // места: середина кучки — на полу, вокруг на 96 ед. ровный пол, до стены недалеко
+        let mut spots: Vec<(usize, V3)> = vec![];
+        for (at, p) in plan.alive() {
+            let pc = &pieces[p.piece];
+            let high: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+            let level = |c: &(i32, i32, f32), r: i32| (0..8).filter(|k| { let a = *k as f32 * std::f32::consts::FRAC_PI_4; let q = (c.0 + (a.cos() * r as f32).round() as i32, c.1 + (a.sin() * r as f32).round() as i32); high.get(&q).is_some_and(|z| (z - c.2).abs() < 40.0) }).count();
+            for c in &pc.floor {
+                if level(c, 3) < 8 || level(c, 2) < 8 || level(c, 5) >= 7 { continue; }
+                let l = [(c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL, c.2];
+                if pc.sockets.iter().any(|s| (s.pos[0] - l[0]).hypot(s.pos[1] - l[1]) < s.width * 0.5 + 112.0) { continue; }
+                spots.push((at, l));
+            }
+        }
+        // матке — самое просторное место в самом дальнем от входа зале, где она помещается; кладки потом встают вокруг
+        let queen: Option<(usize, V3, V3)> = if creatures && !nest.keeper.is_empty() {
+            let far = |i: usize| (plan.placed[i].pos[0]).hypot(plan.placed[i].pos[1]);
+            let girth = models.get(&nest.keeper).filter(|g| !g.is_empty()).map_or(96.0, |g| (0..2).map(|k| g.max[k].max(-g.min[k])).fold(48.0, f32::max) * 0.75);
+            let mut order: Vec<usize> = plan.alive().map(|x| x.0).filter(|&i| pieces[plan.placed[i].piece].floor.len() >= 200).collect();
+            order.sort_by(|a, b| far(*b).total_cmp(&far(*a)));
+            order.into_iter().find_map(|at| {
+                let p = &plan.placed[at];
+                let pc = &pieces[p.piece];
+                let cells: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+                // сколько клеток ровного пола вокруг
+                let room = |c: &(i32, i32, f32)| (1..12).find(|r| (0..8).any(|k| { let a = k as f32 * std::f32::consts::FRAC_PI_4; cells.get(&(c.0 + (a.cos() * *r as f32).round() as i32, c.1 + (a.sin() * *r as f32).round() as i32)).is_none_or(|z| (z - c.2).abs() > 40.0) })).unwrap_or(12);
+                let mut v: Vec<(i32, V3)> = pc.floor.iter().map(|f| (room(f), [(f.0 as f32 + 0.5) * FLOOR_CELL, (f.1 as f32 + 0.5) * FLOOR_CELL, f.2])).filter(|x| x.0 >= 5).collect();
+                v.sort_by_key(|x| std::cmp::Reverse(x.0));
+                v.into_iter().map(|(_, l)| { let w = rot_cw(l, p.q); (at, l, [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]]) })
+                    .find(|(_, l, w)| !busy.iter().any(|b| w[0] > b.0[0] - girth && w[0] < b.1[0] + girth && w[1] > b.0[1] - girth && w[1] < b.1[1] + girth && b.1[2] > w[2] + 6.0 && b.0[2] < w[2] + 160.0)
+                        && !pc.sockets.iter().any(|s| (s.pos[0] - l[0]).hypot(s.pos[1] - l[1]) < s.width * 0.5 + 160.0))
+            })
+        } else { None };
+        let mut set: Vec<(usize, V3)> = vec![];
+        for _ in 0..want * 60 {
+            if set.len() >= want || spots.is_empty() { break; }
+            let (at, l) = spots[rng.below(spots.len())];
+            let p = &plan.placed[at];
+            // в ходах кладок меньше, чем в камерах
+            if !pieces[p.piece].chamber() && rng.chance(0.4) { continue; }
+            let w = rot_cw(l, p.q);
+            let c = [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]];
+            if set.iter().any(|(_, q)| (q[0] - c[0]).hypot(q[1] - c[1]) < 380.0 && (q[2] - c[2]).abs() < 256.0) { continue; }
+            // не поверх камней и обстановки
+            if busy.iter().any(|b| c[0] > b.0[0] - 84.0 && c[0] < b.1[0] + 84.0 && c[1] > b.0[1] - 84.0 && c[1] < b.1[1] + 84.0 && b.1[2] > c[2] + 6.0 && b.0[2] < c[2] + 40.0) { continue; }
+            if queen.is_some_and(|q| (q.2[0] - c[0]).hypot(q.2[1] - c[1]) < 380.0 && (q.2[2] - c[2]).abs() < 256.0) { continue; }
+            // ход мимо кладок остаётся
+            let back = |v: &V3| rot_cw([v[0] - origin[0] - p.pos[0], v[1] - origin[1] - p.pos[1], 0.0], (4 - p.q) % 4);
+            let taken: Vec<V3> = set.iter().filter(|s| s.0 == at).map(|s| back(&s.1)).chain(Some(l)).chain(queen.filter(|q| q.0 == at).map(|q| q.1)).collect();
+            if !stays_open(plan, pieces, at, &|x, y| taken.iter().any(|t| (t[0] - x).hypot(t[1] - y) < 112.0)) { continue; }
+            set.push((at, c));
+        }
+        for (n, &(_, c)) in set.iter().enumerate() {
+            let grp = NEST_GRP + n as u32;
+            let k = nest.count.0 + rng.below(nest.count.1 - nest.count.0 + 1);
+            let turn = rng.unit() * std::f32::consts::TAU;
+            for i in 0..k {
+                // одно яйцо ближе к середине, остальные вокруг, до соседа 50–65
+                let (r, a) = if i == 0 && k > 4 { (rng.unit() * 10.0, turn) } else { let m = (k - usize::from(k > 4)) as f32; (56.0 + rng.unit() * 22.0, turn + (i as f32 + rng.unit() * 0.3) * std::f32::consts::TAU / m) };
+                let id = nest.ids[rng.below(nest.ids.len())].clone();
+                let low = models.get(&id).filter(|g| !g.is_empty()).map_or(0.0, |g| g.min[2]);
+                out.push(Place { id, pos: [c[0] + a.cos() * r, c[1] + a.sin() * r, c[2] - low], rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp });
+            }
+            if lights && !nest.light.is_empty() { out.push(Place { id: nest.light.clone(), pos: [c[0], c[1], c[2] + 98.0], rot: [0.0; 3], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp }); }
+        }
+        // матка смотрит на ближайшую кладку
+        if let Some((_, _, w)) = queen {
+            let d = |c: &V3| (c[0] - w[0]).hypot(c[1] - w[1]);
+            let rz = set.iter().map(|s| s.1).min_by(|a, b| d(a).total_cmp(&d(b))).map_or(0.0, |c| (c[0] - w[0]).atan2(c[1] - w[1]));
+            out.push(Place { id: nest.keeper.clone(), pos: w, rot: [0.0, 0.0, rz], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: NEST_GRP + 0x1_0000 });
+        }
+    }
+    out
+}
+
+/// свисающее со свода (`theme_hang`): лозы. Число — на всю пещеру вместе с пришедшими из снимков. Длинная лоза в низком
+/// ходе, как в игре, уходит верхом в свод, а низ остаётся у самого пола
+#[allow(clippy::too_many_arguments)]
+pub fn free_hang(plan: &FreePlan, pieces: &[FreePiece], kit: &KitDef, hang: &[(Vec<String>, f32)], models: &HashMap<String, Geom>, places: &[Place], origin: V3, density: f32, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    if hang.is_empty() { return out; }
+    let mut world = super::intsettle::World::default();
+    for p in free_build(plan, pieces, kit, origin).iter().filter(|p| p.kind == PlaceKind::Piece) { if let Some(g) = models.get(&p.id) { world.add_placed(g, p.pos, p.rot, p.sc); } }
+    let mut rng = Rng::new(seed ^ 0x11A4);
+    let mut tips: HashMap<&str, Vec<V3>> = HashMap::new();
+    let cells: Vec<(usize, usize)> = plan.alive().flat_map(|(at, p)| (0..pieces[p.piece].floor.len()).map(move |c| (at, c))).collect();
+    if cells.is_empty() { return out; }
+    for (ids, per) in hang {
+        if ids.is_empty() { continue; }
+        let want = (per * (0.5 + density) * tiles_in(plan, pieces) as f32).round() as usize;
+        let mut at: Vec<V3> = places.iter().filter(|p| ids.contains(&p.id)).map(|p| p.pos).collect();
+        for _ in 0..want * 40 {
+            if at.len() >= want { break; }
+            let (pi, ci) = cells[rng.below(cells.len())];
+            let p = &plan.placed[pi];
+            let c = pieces[p.piece].floor[ci];
+            let id = &ids[rng.below(ids.len())];
+            let Some(g) = models.get(id).filter(|g| !g.is_empty()) else { continue };
+            let w = rot_cw([(c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL, c.2], p.q);
+            let (x, y, z) = (origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]);
+            if at.iter().any(|q| (q[0] - x).hypot(q[1] - y) < 160.0 && (q[2] - z).abs() < 600.0) { continue; }
+            let Some(roof) = world.roof(x, y, z + 96.0, z + 1200.0) else { continue };
+            let height = g.max[2] - g.min[2];
+            let turn = rng.unit() * std::f32::consts::TAU;
+            // каждый верхний конец уходит в свод, иначе лоза висит в воздухе
+            let m = obj_matrix([x, y, 0.0], [0.0, 0.0, turn], 1.0);
+            let ends: Option<Vec<f32>> = tips.entry(id.as_str()).or_insert_with(|| super::intsettle::tips(g)).iter().map(|t| { let v = xform_point(&m, *t); world.roof(v[0], v[1], z + 64.0, z + 1400.0).map(|r| r + 6.0 - (t[2] - g.min[2])) }).collect();
+            let Some(ends) = ends else { continue };
+            let low = ends.into_iter().fold(roof - height + 12.0, f32::max).max(z + 14.0 + rng.unit() * 24.0);
+            // выше свода от неё ничего не останется
+            if low > roof - 48.0 { continue; }
+            let pos = [x, y, low - g.min[2]];
+            at.push([x, y, z]);
+            out.push(Place { id: id.clone(), pos, rot: [0.0, 0.0, turn], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: HANG_GRP + out.len() as u32 });
+        }
+    }
+    out
+}
+
+/// рудные жилы (`theme_vein`): по одной сидят в стене, наружу выходит меньше половины, перед ними в воздухе своё свечение,
+/// как в шахтах игры. Сначала — в тупиках и залах, затем где придётся; проход мимо жилы остаётся
+#[allow(clippy::too_many_arguments)]
+pub fn free_veins(kit: &KitDef, plan: &FreePlan, pieces: &[FreePiece], veins: &[Vein], models: &HashMap<String, Geom>, places: &[Place], origin: V3, density: f32, lights: bool, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    if veins.is_empty() { return out; }
+    let mut world = super::intsettle::World::default();
+    for p in free_build(plan, pieces, kit, origin).iter().filter(|p| p.kind == PlaceKind::Piece) { if let Some(g) = models.get(&p.id) { world.add_placed(g, p.pos, p.rot, p.sc); } }
+    let mut rng = Rng::new(seed ^ 0xE0BE);
+    // места у стен: клетка пола, за которой пола нет; направление — от стены внутрь
+    struct Edge { at: usize, pos: V3, inward: [f32; 2], room: f32 }
+    let mut edges: Vec<Edge> = vec![];
+    for (at, p) in plan.alive() {
+        let pc = &pieces[p.piece];
+        if plan.exit.is_some_and(|e| e.0 == at) { continue; }
+        let cells: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+        for &(i, j, z) in &pc.floor {
+            let (mut d, mut n) = ([0.0f32; 2], 0);
+            for a in -2..=2 { for b in -2..=2 { if cells.contains_key(&(i + a, j + b)) { d[0] += a as f32; d[1] += b as f32; n += 1; } } }
+            let l = d[0].hypot(d[1]);
+            if n < 8 || l < 10.0 { continue; }
+            let d = [d[0] / l, d[1] / l];
+            let (x, y) = ((i as f32 + 0.5) * FLOOR_CELL, (j as f32 + 0.5) * FLOOR_CELL);
+            if pc.sockets.iter().any(|s| (s.pos[0] - x).hypot(s.pos[1] - y) < s.width * 0.5 + 48.0) { continue; }
+            // сколько пола до стены напротив
+            let room = (1..24).take_while(|k| cells.contains_key(&(((x + d[0] * *k as f32 * FLOOR_CELL) / FLOOR_CELL).floor() as i32, ((y + d[1] * *k as f32 * FLOOR_CELL) / FLOOR_CELL).floor() as i32))).count() as f32 * FLOOR_CELL;
+            let (w, v) = (rot_cw([x, y, z], p.q), rot_cw([d[0], d[1], 0.0], p.q));
+            edges.push(Edge { at, pos: [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]], inward: [v[0], v[1]], room });
+        }
+    }
+    if edges.is_empty() { return out; }
+    let first = fill_spots(kit, plan, pieces);
+    let mut set: Vec<V3> = vec![];
+    for vein in veins {
+        let ids: Vec<&String> = vein.ids.iter().filter(|id| models.get(*id).is_some_and(|g| !g.is_empty())).collect();
+        // порода жилы — под пещеру: у адамантита есть камни для `pycave` и для остальных
+        let py = kit.key.starts_with("py");
+        let own: Vec<&String> = ids.iter().filter(|id| id.contains("_py") == py).copied().collect();
+        let ids = if own.is_empty() { ids } else { own };
+        if ids.is_empty() { continue; }
+        let want = ((vein.per * (0.5 + density) * tiles_in(plan, pieces) as f32).round() as usize).max(1);
+        let from = set.len();
+        // попытки: по 40 на каждый тупик и зал, дальше — по всей пещере
+        for k in 0..first.len() * 40 + want * 60 {
+            if set.len() - from >= want { break; }
+            let spot = first.get(k / 40).copied();
+            if spot.is_some() && k % 40 == 0 { edges.sort_by_key(|e| Some(e.at) != spot); }
+            let n = spot.map_or(edges.len(), |s| edges.partition_point(|e| e.at == s));
+            if n == 0 { continue; }
+            let e = &edges[rng.below(n)];
+            // в тупике уже есть своя
+            if spot.is_some() && set.iter().any(|q| edges[..n].iter().any(|e| (e.pos[0] - q[0]).hypot(e.pos[1] - q[1]) < 64.0 && (e.pos[2] - q[2]).abs() < 256.0)) { continue; }
+            let id = ids[rng.below(ids.len())];
+            let g = &models[id];
+            let half = [(g.max[0] - g.min[0]) * 0.5, (g.max[1] - g.min[1]) * 0.5];
+            // узкой стороной наружу, с разбросом
+            let slant = (rng.unit() - 0.5) * 1.0;
+            let out_by = half[0] * slant.sin().abs() + half[1] * slant.cos();
+            let deep = 16.0 + rng.unit() * 40.0;
+            if e.room < out_by - deep + 128.0 { continue; }
+            let c = [e.pos[0] - e.inward[0] * deep, e.pos[1] - e.inward[1] * deep, e.pos[2] - 64.0 + rng.unit() * 112.0];
+            if set.iter().any(|q| (q[0] - c[0]).hypot(q[1] - c[1]) < 320.0 && (q[2] - c[2]).abs() < 400.0) { continue; }
+            // за краем пола действительно стена, а не обрыв или соседняя деталь
+            let b = [e.pos[0] - e.inward[0] * 56.0, e.pos[1] - e.inward[1] * 56.0];
+            if !world.touches([b[0] - 40.0, b[1] - 40.0, e.pos[2] + 48.0], [b[0] + 40.0, b[1] + 40.0, e.pos[2] + 112.0]) || world.floor(b[0], b[1], e.pos[2] - 48.0, e.pos[2] + 24.0).is_some() { continue; }
+            // жилу не должен закрывать большой камень или обстановка перед ней
+            let f = [e.pos[0] + e.inward[0] * 96.0, e.pos[1] + e.inward[1] * 96.0];
+            if places.iter().any(|p| cave_rock(&p.id) && (p.pos[0] - f[0]).hypot(p.pos[1] - f[1]) < 128.0 && (p.pos[2] - e.pos[2]).abs() < 200.0) { continue; }
+            let yaw = e.inward[0].atan2(e.inward[1]) + slant + if rng.chance(0.5) { std::f32::consts::PI } else { 0.0 };
+            // треть жил наклонена
+            let tilt = if rng.chance(0.35) { (rng.unit() - 0.5) * 1.4 } else { 0.0 };
+            let grp = VEIN_GRP + set.len() as u32;
+            set.push(c);
+            out.push(Place { id: id.clone(), pos: c, rot: [tilt, 0.0, yaw], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp });
+            if lights && !vein.light.is_empty() {
+                let r = out_by - deep + 56.0;
+                out.push(Place { id: vein.light.clone(), pos: [e.pos[0] + e.inward[0] * r, e.pos[1] + e.inward[1] * r, e.pos[2] + 112.0], rot: [0.0; 3], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp });
+            }
+        }
+    }
+    out
+}
+
+/// рельсы (`theme_rail`): одна прямая ветка вдоль стены по самому длинному ходу, с подъёмами, тупиковыми упорами и
+/// тележкой. Прямой рельс — 256 ед., подъём — 128 с шагом 64 по высоте, упор — 128
+pub fn free_rails(plan: &FreePlan, pieces: &[FreePiece], rail: &Rail, origin: V3, seed: u64) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    let mut rng = Rng::new(seed ^ 0x4A11);
+    if !rng.chance(rail.chance) { return out; }
+    // пол всей пещеры, без зала выхода; этажи друг над другом различаются высотой
+    let mut floor: HashMap<(i32, i32), Vec<f32>> = HashMap::new();
+    for (at, p) in plan.alive() {
+        if plan.exit.is_some_and(|e| e.0 == at) { continue; }
+        for c in &pieces[p.piece].floor {
+            let w = rot_cw([(c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL, c.2], p.q);
+            let k = (((p.pos[0] + w[0]) / FLOOR_CELL).floor() as i32, ((p.pos[1] + w[1]) / FLOOR_CELL).floor() as i32);
+            floor.entry(k).or_default().push(p.pos[2] + w[2]);
+        }
+    }
+    let on = |x: i32, y: i32, z: f32| floor.get(&(x, y)).is_some_and(|v| v.iter().any(|h| (h - z).abs() < 30.0));
+    let mut starts: Vec<((i32, i32), f32)> = floor.iter().flat_map(|(k, v)| v.iter().map(move |z| (*k, *z))).collect();
+    starts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    // звено: длина в клетках и подъём
+    const PART: [(i32, f32); 3] = [(8, 0.0), (4, 64.0), (4, -64.0)];
+    let mut best: Option<(i32, (i32, i32), f32, [i32; 2], Vec<usize>)> = None;
+    for &((x, y), z) in &starts {
+        // начала через клетку: путь от соседней почти тот же
+        if (x + y) % 2 != 0 { continue; }
+        for d in [[1, 0], [0, 1]] {
+            for side in [-1, 1] {
+                let n = [-d[1] * side, d[0] * side];
+                // под рельсами пол, с одной стороны остаётся проход, другая — у стены
+                let clear = |s: i32, h: f32| {
+                    let c = [x + d[0] * s, y + d[1] * s];
+                    (-1..=5).all(|k| on(c[0] + n[0] * k, c[1] + n[1] * k, h))
+                };
+                let fits = |s: i32, len: i32, h: f32, up: f32| (0..=len / 2).all(|k| clear(s + k * 2, h + up * (k * 2) as f32 / len as f32));
+                if !fits(0, 4, z, 0.0) { continue; }
+                let (mut s, mut h, mut set, mut ok) = (4, z, vec![], None);
+                while set.len() < 24 {
+                    if !set.is_empty() && fits(s, 4, h, 0.0) { ok = Some((s, set.len())); }
+                    let Some(k) = (0..3).find(|&k| fits(s, PART[k].0, h, PART[k].1)) else { break };
+                    s += PART[k].0;
+                    h += PART[k].1;
+                    set.push(k);
+                }
+                let Some((len, n)) = ok else { continue };
+                set.truncate(n);
+                if len >= 20 && best.as_ref().is_none_or(|b| len > b.0) { best = Some((len, (x, y), z, d, set)); }
+            }
+        }
+    }
+    let Some((_, at, z0, d, set)) = best else { return out };
+    // +X детали смотрит вдоль `d`
+    let turn = |d: [f32; 2]| -d[1].atan2(d[0]);
+    let (fw, back) = (turn([d[0] as f32, d[1] as f32]), turn([-d[0] as f32, -d[1] as f32]));
+    let mut put = |id: &str, s: f32, z: f32, rz: f32| out.push(Place { id: id.to_string(), pos: [origin[0] + (at.0 as f32 + 0.5 + d[0] as f32 * s) * FLOOR_CELL, origin[1] + (at.1 as f32 + 0.5 + d[1] as f32 * s) * FLOOR_CELL, origin[2] + z + 4.0], rot: [0.0, 0.0, rz], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: RAIL_GRP });
+    put(&rail.ids[2], 2.0, z0, back);
+    let (mut s, mut z) = (4.0, z0);
+    let flat: Vec<usize> = (0..set.len()).filter(|&i| set[i] == 0).collect();
+    let cart = if flat.is_empty() { None } else { Some(flat[rng.below(flat.len())]) };
+    for (i, &k) in set.iter().enumerate() {
+        let (len, up) = PART[k];
+        let mid = s + len as f32 * 0.5;
+        match k { 0 => put(&rail.ids[0], mid, z, fw), 1 => put(&rail.ids[1], mid, z, back), _ => put(&rail.ids[1], mid, z - 64.0, fw) }
+        // колёса на рельсах: тележка на 100 выше, длинной стороной вдоль пути
+        if cart == Some(i) { put(&rail.ids[3], mid, z + 100.0, fw + std::f32::consts::FRAC_PI_2); }
+        s += len as f32;
+        z += up;
+    }
+    put(&rail.ids[2], s + 2.0, z, fw);
+    out
+}
+
+/// останутся ли проёмы детали связаны полом, если занять места `shut`
+fn stays_open(plan: &FreePlan, pieces: &[FreePiece], at: usize, shut: &dyn Fn(f32, f32) -> bool) -> bool {
+    let pc = &pieces[plan.placed[at].piece];
+    let mid = |c: &(i32, i32)| ((c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL);
+    let free: std::collections::HashSet<(i32, i32)> = pc.floor.iter().map(|c| (c.0, c.1)).filter(|c| { let (x, y) = mid(c); !shut(x, y) }).collect();
+    let gates: Vec<(i32, i32)> = pc.sockets.iter().enumerate().filter(|(k, _)| !plan.plugs.contains(&(at, *k))).filter_map(|(_, s)| {
+        let far = |c: &(i32, i32)| { let (x, y) = mid(c); (s.pos[0] - x).hypot(s.pos[1] - y) };
+        free.iter().min_by(|a, b| far(a).total_cmp(&far(b)).then(a.cmp(b))).filter(|c| far(c) < s.width * 0.5 + 96.0).copied()
+    }).collect();
+    if gates.len() < open_ends(plan, pieces, at) { return false; }
+    let Some(&first) = gates.first() else { return true };
+    let mut seen = std::collections::HashSet::from([first]);
+    let mut stack = vec![first];
+    while let Some(c) = stack.pop() {
+        for d in [(1, 0), (-1, 0), (0, 1), (0, -1)] { let n = (c.0 + d.0, c.1 + d.1); if free.contains(&n) && seen.insert(n) { stack.push(n); } }
+    }
+    gates.iter().all(|g| seen.contains(g))
+}
+
+/// места (`theme_camp`): по одному каждого вида на пещеру, в разных залах
+pub fn free_camps(plan: &FreePlan, pieces: &[FreePiece], camps: &[Vec<Vec<DecorItem>>], kit: &KitDef, models: &HashMap<String, Geom>, allows: &dyn Fn(super::interior::Cat) -> bool, origin: V3, seed: u64, rules: &[(Vec<String>, f32)]) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    let is = |k: usize, id: &str| rules.get(k).is_some_and(|r| r.0.iter().any(|a| pat_match(a, id)));
+    let mut busy = vec![];
+    for (k, list) in camps.iter().enumerate() {
+        // главная вещь уже пришла с другим местом (колокола при святилище) — второй не нужно; и наоборот, места,
+        // которые принесли бы второй алтарь, не берутся
+        if out.iter().any(|p| is(k, &p.id)) { continue; }
+        let list: Vec<Vec<DecorItem>> = list.iter().filter(|c| !(0..k).any(|j| out.iter().any(|p| is(j, &p.id)) && c.iter().any(|i| is(j, &i.id)))).cloned().collect();
+        if let Some((hall, mut v)) = free_camp(plan, pieces, &list, kit, models, allows, origin, seed ^ (k as u64) << 32, &busy) {
+            busy.push(hall);
+            for p in &mut v { p.grp = CAMP_GRP + k as u32; }
+            out.extend(v);
+        }
+    }
+    out
+}
+
+/// одно место, снятое с пещеры игры целиком, — в зал, где для него больше всего места.
+/// Помост ложится на самую высокую точку пола под ним, остальное встаёт на пол или остаётся на своей опоре
+#[allow(clippy::too_many_arguments)]
+fn free_camp(plan: &FreePlan, pieces: &[FreePiece], camps: &[Vec<DecorItem>], kit: &KitDef, models: &HashMap<String, Geom>, allows: &dyn Fn(super::interior::Cat) -> bool, origin: V3, seed: u64, busy: &[usize]) -> Option<(usize, Vec<Place>)> {
+    if camps.is_empty() { return None; }
+    let mut rng = Rng::new(seed ^ 0xCA3F);
+    let deck = |id: &str| kit.deck.iter().any(|p| pat_match(p, id));
+    let mut best: Option<(f32, usize, Vec<Place>)> = None;
+    let halls: Vec<usize> = plan.alive().filter(|(i, p)| plan.exit.is_none_or(|e| e.0 != *i) && !busy.contains(i) && pieces[p.piece].floor.len() >= 150).map(|(i, _)| i).collect();
+    // жильё выбирается на пещеру, а не на зал: иначе всегда побеждало бы самое маленькое
+    let first = rng.below(camps.len());
+    for turn in 0..camps.len() {
+        let camp: Vec<&DecorItem> = camps[(first + turn) % camps.len()].iter().filter(|i| allows(i.cat)).collect();
+        if camp.len() < 4 { continue; }
+        let geoms: Vec<Option<&Geom>> = camp.iter().map(|i| models.get(&i.id).filter(|g| !g.is_empty())).collect();
+        let decks: Vec<usize> = (0..camp.len()).filter(|&n| deck(&camp[n].id)).collect();
+        // главные вещи мест: первая — своя, но при алтаре бывают и колокола
+        let mains: Vec<usize> = (0..camp.len()).filter(|&n| n == 0 || kit.themes.iter().flat_map(|t| &t.camps).any(|c| c.0.iter().any(|a| pat_match(a, &camp[n].id)))).collect();
+        for &at in &halls {
+            let p = &plan.placed[at];
+            let pc = &pieces[p.piece];
+            let cells: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+            let floor = |x: f32, y: f32| cells.get(&((x / FLOOR_CELL).floor() as i32, (y / FLOOR_CELL).floor() as i32)).copied();
+            for _ in 0..240 {
+                // хорошее место уже есть — дальше не искать
+                if best.as_ref().is_some_and(|b| b.0 > 0.95) { break; }
+                let c = pc.floor[rng.below(pc.floor.len())];
+                let (cx, cy) = ((c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL);
+                let ang = rng.below(24) as f32 * std::f32::consts::PI / 12.0;
+                let (s, k) = ang.sin_cos();
+                // в системе детали: место, поворот и габарит каждой вещи (высота пока от главной вещи)
+                let put = |n: usize| -> (V3, V3, Option<(V3, V3)>) {
+                    let i = camp[n];
+                    let pos = [cx + i.pos[0] * k + i.pos[1] * s, cy - i.pos[0] * s + i.pos[1] * k, i.pos[2]];
+                    let rot = turn_rot(i.rot, ang);
+                    (pos, rot, geoms[n].map(|g| world_box(g, pos, rot, i.sc)))
+                };
+                // большинство мест не годится: сначала только настил, остальное — если он лёг
+                let mut set: Vec<(V3, V3, Option<(V3, V3)>)> = vec![([0.0; 3], [0.0; 3], None); camp.len()];
+                for &n in &decks { set[n] = put(n); }
+                // пол под помостом: почти везде есть и перепад не больше высоты его свай
+                let mut zs = vec![];
+                let mut lost = 0;
+                for &n in &decks {
+                    let Some(g) = models.get(&camp[n].id) else { continue };
+                    for (a, b) in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9), (0.5, 0.5), (0.5, 0.1), (0.5, 0.9), (0.1, 0.5), (0.9, 0.5)] {
+                        let l = [(g.min[0] + (g.max[0] - g.min[0]) * a) * camp[n].sc, (g.min[1] + (g.max[1] - g.min[1]) * b) * camp[n].sc];
+                        let (s, k) = set[n].1[2].sin_cos();
+                        match floor(set[n].0[0] + l[0] * k + l[1] * s, set[n].0[1] - l[0] * s + l[1] * k) { Some(z) => zs.push(z), None => lost += 1 }
+                    }
+                }
+                // высокое основание (площадка святилища) в игре уходит краями в стены и в пол
+                let tall = decks.iter().filter_map(|&n| set[n].2.map(|b| b.1[2] - b.0[2])).fold(f32::MAX, f32::min) > 48.0 && !decks.is_empty();
+                if tall && lost * 3 > zs.len() * 2 || !tall && lost * 6 > zs.len() { continue; }
+                let (lo, hi) = zs.iter().fold((f32::MAX, f32::MIN), |a, z| (a.0.min(*z), a.1.max(*z)));
+                if !zs.is_empty() && hi - lo > if tall { 52.0 } else { 96.0 } { continue; }
+                let top = decks.iter().filter_map(|&n| set[n].2.map(|b| b.0[2])).fold(f32::MIN, f32::max);
+                for n in 0..camp.len() { if !decks.contains(&n) { set[n] = put(n); } }
+                let on_deck = |x: f32, y: f32| decks.iter().any(|&n| {
+                    let Some(g) = models.get(&camp[n].id) else { return false };
+                    let (s, k) = set[n].1[2].sin_cos();
+                    let (dx, dy) = ((x - set[n].0[0]) / camp[n].sc, (y - set[n].0[1]) / camp[n].sc);
+                    let l = [dx * k - dy * s, dx * s + dy * k];
+                    (0..2).all(|q| l[q] > g.min[q] && l[q] < g.max[q])
+                });
+                // снизу вверх: опора раньше того, что на ней
+                let mut order: Vec<usize> = (0..camp.len()).collect();
+                order.sort_by(|a, b| { let z = |n: usize| set[n].2.map_or(set[n].0[2], |b| b.0[2]); z(*a).total_cmp(&z(*b)) });
+                let base = if zs.is_empty() { None } else if tall { Some(lo - 16.0 - top) } else { Some(hi + 4.0 - top) };
+                // подвешено к главной вещи (колокол на раме): высота общая с ней, и без колокола место не годится. По краям
+                // круга колокол бывает чуть в стороне от тонкой рамы
+                let hung = |n: usize| mains.iter().copied().filter(|&m| m != n).find(|&m| set[m].2.zip(set[n].2).is_some_and(|(h, b)| {
+                    let (x, y) = ((b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0);
+                    x > h.0[0] - 24.0 && x < h.1[0] + 24.0 && y > h.0[1] - 24.0 && y < h.1[1] + 24.0 && b.0[2] > h.0[2] + 16.0 && b.1[2] - b.0[2] >= 16.0 && b.1[2] < h.1[2] + 4.0 && b.1[2] > h.1[2] - 60.0
+                }));
+                let mut dz: Vec<Option<f32>> = vec![None; camp.len()];
+                for &n in &order {
+                    let (x, y) = set[n].2.map_or((set[n].0[0], set[n].0[1]), |b| ((b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0));
+                    // нет пола детали — там стена, хотя бы туда и заходил край площадки
+                    if decks.contains(&n) { dz[n] = base; continue; }
+                    if floor(x, y).is_none() { continue; }
+                    if base.is_some() && (deck(&camp[n].id) || on_deck(x, y)) { dz[n] = base; continue; }
+                    let Some(b) = set[n].2 else { dz[n] = dz[0].or(base); continue };
+                    if let Some(m) = hung(n) { dz[n] = dz[m]; continue; }
+                    let host = (0..camp.len()).filter(|&m| m != n && dz[m].is_some()).filter(|&m| set[m].2.is_some_and(|h| (n != 0 || (h.1[0] - h.0[0]) * (h.1[1] - h.0[1]) > (b.1[0] - b.0[0]) * (b.1[1] - b.0[1]) * 0.5) && x > h.0[0] && x < h.1[0] && y > h.0[1] && y < h.1[1] && b.0[2] > h.0[2] + 4.0 && b.0[2] < h.1[2] + 6.0)).max_by(|a, b| set[*a].2.map_or(0.0, |h| h.1[2]).total_cmp(&set[*b].2.map_or(0.0, |h| h.1[2])));
+                    dz[n] = match host { Some(m) => dz[m], None => floor(x, y).map(|z| z - b.0[2]) };
+                }
+                // главная вещь стоит на полу вся, углом в стену не уходит
+                if set[0].2.is_some_and(|b| [(b.0[0], b.0[1]), (b.0[0], b.1[1]), (b.1[0], b.0[1]), (b.1[0], b.1[1])].iter().any(|c| floor(c.0, c.1).is_none())) { continue; }
+                // мелочь, попавшая к проёму, не ставится; главная вещь и настил к проёму не подходят (проверка ниже)
+                let gates: Vec<&Socket> = pc.sockets.iter().enumerate().filter(|(j, _)| !plan.plugs.contains(&(at, *j))).map(|x| x.1).collect();
+                for n in 1..camp.len() { if !decks.contains(&n) && gates.iter().any(|s| (s.pos[0] - set[n].0[0]).hypot(s.pos[1] - set[n].0[1]) < s.width * 0.5 + 64.0) { dz[n] = None; } }
+                if (1..camp.len()).any(|n| dz[n].is_none() && hung(n).is_some_and(|m| m == 0 || dz[m].is_some())) { continue; }
+                let kept = dz.iter().flatten().count();
+                if dz[0].is_none() || kept < 4 || kept * 10 < camp.len() * 6 { continue; }
+                // ровнее и полнее — лучше
+                let score = kept as f32 / camp.len() as f32 - if zs.is_empty() { 0.0 } else { (hi - lo) / 300.0 } + rng.unit() * 0.15;
+                if best.as_ref().is_some_and(|b| b.0 >= score) { continue; }
+                let solid: Vec<(V3, V3)> = (0..camp.len()).filter(|&n| dz[n].is_some() && !decks.contains(&n)).filter_map(|n| set[n].2).filter(|b| b.1[2] - b.0[2] > 24.0).collect();
+                let shut = |x: f32, y: f32| solid.iter().any(|b| x > b.0[0] - 16.0 && x < b.1[0] + 16.0 && y > b.0[1] - 16.0 && y < b.1[1] + 16.0);
+                // проёмы не загорожены и до них можно дойти
+                let gap = gates.iter().any(|s| (0..camp.len()).any(|n| dz[n].is_some() && ((s.pos[0] - set[n].0[0]).hypot(s.pos[1] - set[n].0[1]) < s.width * 0.5 + 64.0
+                    || tall && decks.contains(&n) && set[n].2.is_some_and(|b| s.pos[0] > b.0[0] - 32.0 && s.pos[0] < b.1[0] + 32.0 && s.pos[1] > b.0[1] - 32.0 && s.pos[1] < b.1[1] + 32.0))));
+                if gap || !stays_open(plan, pieces, at, &shut) { continue; }
+                let v = (0..camp.len()).filter_map(|n| dz[n].map(|d| {
+                    let w = rot_cw([set[n].0[0], set[n].0[1], set[n].0[2] + d], p.q);
+                    Place { id: camp[n].id.clone(), pos: [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]], rot: turn_rot(set[n].1, quarter_rad(p.q)), sc: camp[n].sc, kind: PlaceKind::Decor, dest: None, grp: CAMP_GRP }
+                })).collect();
+                best = Some((score, at, v));
+            }
+        }
+        if best.is_some() { break; }
+    }
+    best.map(|b| (b.1, b.2))
+}
+
+/// гроздья кристаллов (`theme_cluster`): у стены, в разных деталях, грибы у подножия и свет; где уже что-то стоит, не растут
+pub fn free_clusters(plan: &FreePlan, pieces: &[FreePiece], clusters: &[Cluster], models: &HashMap<String, Geom>, places: &[Place], lights: bool, origin: V3, seed: u64, round: u32) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    if clusters.is_empty() { return out; }
+    let mut rng = Rng::new(seed ^ 0xC757 ^ (round as u64) << 24);
+    let busy: Vec<(V3, V3)> = places.iter().filter(|p| p.kind == PlaceKind::Decor && !p.id.starts_with("flora_")).filter_map(|p| models.get(&p.id).filter(|g| !g.is_empty()).map(|g| world_box(g, p.pos, p.rot, p.sc))).collect();
+    // где гроздь уже есть (из снимка игры или прошлого раза)
+    let grown = |i: usize, id: &str| { let p = &plan.placed[i]; let pc = &pieces[p.piece]; let c = rot_cw([(pc.min[0] + pc.max[0]) / 2.0, (pc.min[1] + pc.max[1]) / 2.0, 0.0], p.q); let r = (pc.max[0] - pc.min[0]).max(pc.max[1] - pc.min[1]) * 0.5;
+        places.iter().any(|q| q.id == id && (q.pos[0] - origin[0] - p.pos[0] - c[0]).abs() < r && (q.pos[1] - origin[1] - p.pos[1] - c[1]).abs() < r) };
+    for (ci, cl) in clusters.iter().enumerate() {
+        let mut spots: Vec<usize> = plan.alive().filter(|(i, p)| plan.exit.is_none_or(|e| e.0 != *i) && pieces[p.piece].floor.len() >= 30 && !grown(*i, &cl.ids[0])).map(|(i, _)| i).collect();
+        let have = places.iter().filter(|p| p.grp & super::interior::TOP == 0 && p.grp >= CLUSTER_GRP && p.grp < FILL_GRP && p.id == cl.ids[0]).map(|p| p.grp).collect::<std::collections::HashSet<_>>().len();
+        let want = ((plan.alive().count() as f32 * cl.per).round() as usize).max(1).saturating_sub(have);
+        rng.shuffle(&mut spots);
+        for (n, &i) in spots.iter().take(want).enumerate() {
+            let p = &plan.placed[i];
+            let pc = &pieces[p.piece];
+            let cells: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+            let floor = |x: f32, y: f32| cells.get(&((x / FLOOR_CELL).floor() as i32, (y / FLOOR_CELL).floor() as i32)).copied();
+            let near_gap = |x: f32, y: f32| pc.sockets.iter().enumerate().any(|(k, s)| !plan.plugs.contains(&(i, k)) && (s.pos[0] - x).hypot(s.pos[1] - y) < s.width * 0.5 + 64.0);
+            let world = |l: V3| { let w = rot_cw(l, p.q); [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2]] };
+            let taken = |w: V3, r: f32| busy.iter().any(|b| w[0] > b.0[0] - r && w[0] < b.1[0] + r && w[1] > b.0[1] - r && w[1] < b.1[1] + r && w[2] < b.1[2] && w[2] + 160.0 > b.0[2]);
+            let edge: Vec<(f32, f32, f32)> = pc.floor.iter().filter(|c| [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|d| !cells.contains_key(&(c.0 + d.0, c.1 + d.1))))
+                .map(|c| ((c.0 as f32 + 0.5) * FLOOR_CELL, (c.1 as f32 + 0.5) * FLOOR_CELL, c.2)).filter(|c| !near_gap(c.0, c.1)).collect();
+            if edge.is_empty() { continue; }
+            let r = cl.ids.iter().filter_map(|id| models.get(id)).map(|g| (g.max[0] - g.min[0]).min(g.max[1] - g.min[1]) * 0.25 * cl.sc).fold(24.0, f32::max);
+            let grp = CLUSTER_GRP + (round << 20) + (ci as u32) * 4096 + n as u32;
+            for _ in 0..24 {
+                let c = edge[rng.below(edge.len())];
+                if taken(world([c.0, c.1, c.2]), r) || !stays_open(plan, pieces, i, &|x, y| (x - c.0).hypot(y - c.1) < r * 2.0) { continue; }
+                // первый стоит почти прямо, соседи клонятся сильнее
+                let mut at: Vec<(f32, f32)> = vec![];
+                for k in 0..1 + rng.below(3) {
+                    let e = if k == 0 { c } else {
+                        let near: Vec<&(f32, f32, f32)> = edge.iter().filter(|e| { let d = (e.0 - c.0).hypot(e.1 - c.1); d > r && d < r * 3.5 && (e.2 - c.2).abs() < 64.0 && !at.iter().any(|a| (a.0 - e.0).hypot(a.1 - e.1) < r) && !taken(world([e.0, e.1, e.2]), r) }).collect();
+                        if near.is_empty() { break; }
+                        *near[rng.below(near.len())]
+                    };
+                    at.push((e.0, e.1));
+                    let lean = if k == 0 { 0.35 } else { 0.6 };
+                    let id = cl.ids[rng.below(cl.ids.len())].clone();
+                    let rot = [(rng.unit() - 0.5) * 2.0 * lean, (rng.unit() - 0.5) * 2.0 * lean, rng.unit() * std::f32::consts::TAU];
+                    let mut pos = world([e.0, e.1, e.2]);
+                    // основание целиком в полу: у наклонённого кристалла один его край иначе приподнят
+                    if let Some(g) = models.get(&id).filter(|g| !g.is_empty()) {
+                        let m = obj_matrix(pos, rot, cl.sc);
+                        let low = g.min[2] + (g.max[2] - g.min[2]) * 0.03;
+                        let up = g.tris.iter().flatten().filter(|v| v[2] <= low).map(|v| {
+                            let w = xform_point(&m, *v);
+                            let l = rot_cw([w[0] - origin[0] - p.pos[0], w[1] - origin[1] - p.pos[1], 0.0], (4 - p.q) % 4);
+                            w[2] - (floor(l[0], l[1]).unwrap_or(e.2).min(e.2 + 64.0) + origin[2] + p.pos[2])
+                        }).fold(0.0, f32::max);
+                        pos[2] -= up.min(160.0) + 6.0;
+                    }
+                    out.push(Place { id, pos, rot, sc: cl.sc, kind: PlaceKind::Decor, dest: None, grp });
+                }
+                let mut feet: Vec<(f32, f32)> = vec![];
+                if !cl.foot.is_empty() {
+                    for _ in 0..3 + rng.below(4) {
+                        for _ in 0..8 {
+                            let (a, d) = (rng.unit() * std::f32::consts::TAU, r * (0.9 + rng.unit() * 1.8));
+                            let (x, y) = (c.0 + a.cos() * d, c.1 + a.sin() * d);
+                            let Some(z) = floor(x, y) else { continue };
+                            if near_gap(x, y) || (z - c.2).abs() > 64.0 || at.iter().any(|q| (q.0 - x).hypot(q.1 - y) < r * 0.8) || feet.iter().any(|q| (q.0 - x).hypot(q.1 - y) < 36.0) { continue; }
+                            feet.push((x, y));
+                            let id = cl.foot[rng.below(cl.foot.len())].clone();
+                            let sc = 0.8 + rng.unit() * 0.4;
+                            let low = models.get(&id).filter(|g| !g.is_empty()).map_or(0.0, |g| g.min[2] * sc);
+                            out.push(Place { id, pos: world([x, y, z - low]), rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc, kind: PlaceKind::Decor, dest: None, grp });
+                            break;
+                        }
+                    }
+                }
+                if lights && !cl.light.is_empty() { out.push(Place { id: cl.light.clone(), pos: world([c.0, c.1, c.2 + 96.0]), rot: [0.0; 3], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp }); }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// места темы — по группе на каждое; гроздья — между россыпью и наполнением
+pub const CAMP_GRP: u32 = 9_000_000;
+/// кладки (`theme_nest`) и свисающее со свода (`theme_hang`)
+pub const NEST_GRP: u32 = 0x4800_0000;
+pub const HANG_GRP: u32 = 0x4900_0000;
+/// жилы (`theme_vein`) со своим светом и рельсы (`theme_rail`): проверка их не трогает, а мешающее им убирает
+pub const VEIN_GRP: u32 = 0x4A00_0000;
+pub const RAIL_GRP: u32 = 0x4B00_0000;
+pub const CLUSTER_GRP: u32 = 0x5000_0000;
+
+/// группы россыпи и наполнения — от этого числа: проверка обстановки разбирает их последними, и при наложении уходят
+/// они, а не вещи из снимков игры
+pub const LAST_GRP: u32 = 0x4000_0000;
+pub const FILL_GRP: u32 = 0x6000_0000;
+
+/// пустые тупики и залы: сколько клеток пола (32×32) у детали, чтобы её обставлять, и с какой площади она зал
+const FILL_MIN: usize = 40;
+const FILL_HALL: usize = 260;
+
+/// открытые проёмы детали плана: не заглушки. Дверь выхода и дверь на другой уровень — тоже проход
+pub fn open_ends(plan: &FreePlan, pieces: &[FreePiece], at: usize) -> usize {
+    pieces[plan.placed[at].piece].sockets.len() - plan.plugs.iter().filter(|p| p.0 == at).count()
+}
+
+/// детали, которые не должны быть пустыми: тупики и большие залы пещеры
+pub fn fill_spots(kit: &KitDef, plan: &FreePlan, pieces: &[FreePiece]) -> Vec<usize> {
+    plan.alive().filter(|(i, p)| {
+        let n = pieces[p.piece].floor.len();
+        // вход в пещеру — не тупик: он и в игре пустой
+        plan.exit.is_none_or(|e| e.0 != *i) && !kit.start.iter().any(|s| pat_match(s, &pieces[p.piece].id)) && (n >= FILL_HALL || n >= FILL_MIN && open_ends(plan, pieces, *i) <= 1)
+    }).map(|(i, _)| i).collect()
+}
+
+/// заметная вещь: не свет, не звук, не лианы и не сам камень пещеры
+pub fn counts_as_real(id: &str) -> bool {
+    !(id.starts_with("light_") || id.starts_with("sound_") || id.contains("vine") || id.contains("ivy") || id.contains("cavern_beam") || id.contains("cave_plant") || id.contains("_rock_") && !id.starts_with("rock_") || id.contains("boulder"))
+}
+
+/// сколько заметных вещей стоит в детали плана
+fn real_in(plan: &FreePlan, pieces: &[FreePiece], i: usize, places: &[Place], origin: V3, real: &dyn Fn(&str) -> bool) -> usize {
+    let p = &plan.placed[i];
+    let pc = &pieces[p.piece];
+    // габарит детали в мире
+    let c = [rot_cw(pc.min, p.q), rot_cw(pc.max, p.q)];
+    let (x0, x1) = (c[0][0].min(c[1][0]) + p.pos[0] + origin[0], c[0][0].max(c[1][0]) + p.pos[0] + origin[0]);
+    let (y0, y1) = (c[0][1].min(c[1][1]) + p.pos[1] + origin[1], c[0][1].max(c[1][1]) + p.pos[1] + origin[1]);
+    let (z0, z1) = (pc.min[2] + p.pos[2] + origin[2], pc.max[2] + p.pos[2] + origin[2]);
+    places.iter().filter(|d| d.kind == PlaceKind::Decor && real(&d.id) && d.pos[0] > x0 && d.pos[0] < x1 && d.pos[1] > y0 && d.pos[1] < y1 && d.pos[2] > z0 - 16.0 && d.pos[2] < z1).count()
+}
+
+/// тупики и залы без единой заметной вещи (для проверки)
+#[cfg(test)]
+pub fn empty_spots(kit: &KitDef, plan: &FreePlan, pieces: &[FreePiece], places: &[Place], origin: V3, real: &dyn Fn(&str) -> bool) -> (usize, Vec<String>) {
+    let s = fill_spots(kit, plan, pieces);
+    (s.len(), s.iter().filter(|&&i| real_in(plan, pieces, i, places, origin, real) == 0).map(|&i| pieces[plan.placed[i].piece].id.clone()).collect())
+}
+
+/// наполнение: в тупиках и залах, где после проверки меньше трёх заметных вещей, — кучка предметов темы у стены
+#[allow(clippy::too_many_arguments)]
+pub fn free_fill(kit: &KitDef, plan: &FreePlan, pieces: &[FreePiece], ids: &[String], models: &HashMap<String, Geom>, real: &dyn Fn(&str) -> bool, places: &[Place], origin: V3, seed: u64, round: u32, clutch: bool, sparse: bool) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    if ids.is_empty() { return out; }
+    let mut rng = Rng::new(seed ^ 0xF111 ^ (round as u64) << 20);
+    let mut at: Vec<(V3, f32)> = vec![];
+    for i in fill_spots(kit, plan, pieces) {
+        let p = &plan.placed[i];
+        let pc = &pieces[p.piece];
+        let have = real_in(plan, pieces, i, places, origin, real);
+        if have >= if round == 0 && !sparse { 3 } else { 1 } { continue; }
+        let cells: HashMap<(i32, i32), f32> = pc.floor.iter().map(|c| ((c.0, c.1), c.2)).collect();
+        // не у проёма; в маленьком тупике — хотя бы не в самом проёме. Заложенный проём — та же стена
+        let near_gap = |x: f32, y: f32, m: f32| pc.sockets.iter().enumerate().any(|(k, s)| !plan.plugs.contains(&(i, k)) && (s.pos[0] - x).hypot(s.pos[1] - y) < s.width * 0.5 + m);
+        // клетки у стены и направление от неё: среднее направление на соседние клетки пола
+        let edges = |m: f32| -> Vec<(f32, f32, f32, [f32; 2])> { pc.floor.iter().filter_map(|&(i, j, z)| {
+            let (x, y) = ((i as f32 + 0.5) * FLOOR_CELL, (j as f32 + 0.5) * FLOOR_CELL);
+            if near_gap(x, y, m) { return None; }
+            let (mut d, mut n) = ([0.0f32; 2], 0);
+            for a in -2..=2 { for b in -2..=2 { if cells.get(&(i + a, j + b)).is_some_and(|h| (h - z).abs() < 40.0) { d[0] += a as f32; d[1] += b as f32; n += 1; } } }
+            let l = d[0].hypot(d[1]);
+            (n >= 8 && l > 6.0).then(|| (x, y, z, [d[0] / l, d[1] / l]))
+        }).collect() };
+        let mut edge = edges(96.0);
+        if edge.len() < 6 { edge = edges(0.0); }
+        if edge.is_empty() {
+            // узкий косой ход: у стены ровного места нет — любая клетка пола не в проёме
+            edge = pc.floor.iter().map(|&(i, j, z)| ((i as f32 + 0.5) * FLOOR_CELL, (j as f32 + 0.5) * FLOOR_CELL, z, [0.0, 0.0])).filter(|c| !near_gap(c.0, c.1, 0.0)).collect();
+        }
+        if edge.is_empty() { continue; }
+        if std::env::var_os("MFRCS_SETTLE_DBG").is_some() { eprintln!("наполнить {} (раунд {round}): пола {}, мест {}, есть {have}, деталь {:?}..{:?} на {:?}", pc.id, pc.floor.len(), edge.len(), pc.min, pc.max, p.pos); }
+        // в рудных шахтах ящиков мало: главное там — жилы
+        let want = if sparse { 2 + rng.below(3) } else { (3 + pc.floor.len() / 160).min(7) };
+        let mut put = 0;
+        // яйца лежат кладкой, а не поодиночке: кружок вокруг места у стены
+        if clutch {
+            let Some(g) = models.get(&ids[0]).filter(|g| !g.is_empty()) else { continue };
+            let mut best: Vec<V3> = vec![];
+            for _ in 0..24 {
+                let s = edge[rng.below(edge.len())];
+                let c = [s.0 + s.3[0] * 96.0, s.1 + s.3[1] * 96.0];
+                let turn = rng.unit() * std::f32::consts::TAU;
+                let v: Vec<V3> = (0..5).filter_map(|k| {
+                    let a = turn + k as f32 * std::f32::consts::TAU / 5.0;
+                    let (x, y) = (c[0] + a.cos() * 72.0, c[1] + a.sin() * 72.0);
+                    let z = *cells.get(&((x / FLOOR_CELL).floor() as i32, (y / FLOOR_CELL).floor() as i32))?;
+                    let w = rot_cw([x, y, z], p.q);
+                    let pos = [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2] - g.min[2]];
+                    ((z - s.2).abs() < 72.0 && !places.iter().any(|o| (o.pos[0] - pos[0]).hypot(o.pos[1] - pos[1]) < 72.0 && (o.pos[2] - pos[2]).abs() < 96.0)).then_some(pos)
+                }).collect();
+                if v.len() > best.len() { best = v; }
+                if best.len() == 5 { break; }
+            }
+            for (n, pos) in best.into_iter().enumerate() { out.push(Place { id: ids[0].clone(), pos, rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: FILL_GRP + (round << 24) + (i as u32) * 16 + n as u32 }); }
+            continue;
+        }
+        // две кучки: в разных местах стены
+        let mut seat = edge[rng.below(edge.len())];
+        for k in 0..want {
+            if k == want / 2 + 1 { seat = edge[rng.below(edge.len())]; }
+            let id = &ids[rng.below(ids.len())];
+            let Some(g) = models.get(id).filter(|g| !g.is_empty()) else { continue };
+            let r = (g.max[0] - g.min[0]).max(g.max[1] - g.min[1]) * 0.5;
+            let near: Vec<&(f32, f32, f32, [f32; 2])> = edge.iter().filter(|e| (e.0 - seat.0).hypot(e.1 - seat.1) < 176.0 && (e.2 - seat.2).abs() < 64.0).collect();
+            for _ in 0..16 {
+                let e = near[rng.below(near.len())];
+                // от края пола внутрь на полразмера: спиной к стене, но не в ней
+                let step = (r - 8.0).clamp(0.0, 96.0) + rng.range(0, 10) as f32;
+                let (x, y) = (e.0 + e.3[0] * step, e.1 + e.3[1] * step);
+                let Some(&z) = cells.get(&((x / FLOOR_CELL).floor() as i32, (y / FLOOR_CELL).floor() as i32)) else { continue };
+                let w = rot_cw([x, y, z], p.q);
+                let pos = [origin[0] + p.pos[0] + w[0], origin[1] + p.pos[1] + w[1], origin[2] + p.pos[2] + w[2] - g.min[2]];
+                if at.iter().any(|(q, s)| (q[0] - pos[0]).hypot(q[1] - pos[1]) < (r + s) * 0.9 && (q[2] - pos[2]).abs() < 192.0) { continue; }
+                at.push((pos, r));
+                out.push(Place { id: id.clone(), pos, rot: [0.0, 0.0, rng.unit() * std::f32::consts::TAU], sc: 1.0, kind: PlaceKind::Decor, dest: None, grp: FILL_GRP + (round << 24) + (i as u32) * 16 + put });
+                put += 1;
+                break;
             }
         }
     }
@@ -1083,7 +1943,7 @@ mod tests {
             let Some(refs) = v["references"].as_array() else { continue };
             let f3 = |x: &serde_json::Value| -> V3 { let a = x.as_array(); let g = |k: usize| a.and_then(|a| a.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32; [g(0), g(1), g(2)] };
             cells.push(refs.iter().filter(|r| !r["deleted"].as_bool().unwrap_or(false)).map(|r| SeenRef { id: r["id"].as_str().unwrap_or("").to_lowercase(), tag: *b"STAT",
-                pos: f3(&r["translation"]), rot: f3(&r["rotation"]), sc: r["scale"].as_f64().unwrap_or(1.0) as f32, script: false }).collect());
+                pos: f3(&r["translation"]), rot: f3(&r["rotation"]), sc: r["scale"].as_f64().unwrap_or(1.0) as f32, script: false, to: None }).collect());
         }
         let mut report = String::new();
         for kit in parse_kits(DEFAULT_KITS).into_iter().filter(|k| k.free && (only.is_empty() || k.key == only)) {
@@ -1098,6 +1958,7 @@ mod tests {
             let mut pieces = pieces;
             let mut joints = learn_free(&kit, &mut pieces, &cells);
             add_tile_rooms(&kit, &mut pieces, &mut joints);
+            add_chambers(&kit, &mut pieces, &mut joints, &cells);
             let socks: usize = pieces.iter().map(|p| p.sockets.len()).sum();
             let cover = (0..pieces.len()).flat_map(|i| (0..pieces[i].sockets.len()).map(move |s| (i, s))).filter(|k| joints.m.contains_key(k)).count();
             report += &format!("[{}] NIF {}, деталей {} (лестниц {}), стыков {}, проёмов со стыками {cover} из {socks}\n", kit.key, geoms.len(), pieces.len(), pieces.iter().filter(|p| p.is_stair()).count(), joints.count());

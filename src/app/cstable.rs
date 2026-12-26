@@ -51,7 +51,7 @@ pub fn cs_table(ui: &mut Ui, t: &Tbl, cell: &mut dyn FnMut(&mut Ui, usize, usize
     {
         for i in 1..t.heads.len() {
             let hr = Rect::from_min_max(Pos2::new(xs[i] - 3.0, area.min.y), Pos2::new(xs[i] + 3.0, area.min.y + hh));
-            let rsp = ui.interact(hr, egui::Id::new(("cst_hs", t.salt, i)), Sense::drag());
+            let rsp = ui.interact(hr, egui::Id::new(("cst_hs", t.salt, i)).with(ui.layer_id()), Sense::drag());
             if rsp.hovered() || rsp.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
             if rsp.dragged() {
                 let d = rsp.drag_delta().x / area.width() * total;
@@ -82,7 +82,7 @@ pub fn cs_table(ui: &mut Ui, t: &Tbl, cell: &mut dyn FnMut(&mut Ui, usize, usize
             let sid = egui::Id::new(("cst_sort", t.salt));
             let cur: Option<(usize, bool)> = ui.data(|d| d.get_temp(sid));
             let hit = Rect::from_min_max(Pos2::new(r.min.x + 4.0, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y));
-            if ui.interact(hit, egui::Id::new(("cst_hclick", t.salt, i)), Sense::click()).clicked() {
+            if ui.interact(hit, egui::Id::new(("cst_hclick", t.salt, i)).with(ui.layer_id()), Sense::click()).clicked() {
                 let nv = match cur { Some((c, asc)) if c == i => (i, !asc), _ => (i, true) };
                 ui.data_mut(|d| d.insert_temp(sid, nv));
                 ui.ctx().request_repaint();
@@ -104,7 +104,7 @@ pub fn cs_table(ui: &mut Ui, t: &Tbl, cell: &mut dyn FnMut(&mut Ui, usize, usize
     // необязательный пункт «New» в меню (подпись кладёт вызывающий в данные перед таблицей)
     let new_label: Option<String> = ui.data(|d| d.get_temp(egui::Id::new(("cst_newlbl", t.salt))));
     // фон таблицы (вне строк) отвечает на правую кнопку: «добавить»
-    let body_resp = ui.interact(body, egui::Id::new(("cst_body", t.salt)), Sense::click());
+    let body_resp = ui.interact(body, egui::Id::new(("cst_body", t.salt)).with(ui.layer_id()), Sense::click());
     let mut bui = ui.new_child(UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::LEFT)));
     bui.set_clip_rect(body.intersect(ui.clip_rect()));
     // заметная полоса прокрутки: серый ползунок на светло-сером фоне

@@ -122,7 +122,7 @@ impl R3 {
         }
         self.rot_pivot = None;
         self.hover_stale = true;
-        self.need_fit = false;
+        self.fit_cam = None;
         Some((index, cursor + 1, candidates.len()))
     }
 
@@ -566,7 +566,7 @@ mod tests {
         let record = app.insert_value(*b"PGRD", grid.to_json(None)).unwrap();
         app.r3_load_cell(cell.0, cell.1);
         app.pg_start();
-        app.r3.need_fit = false;
+        app.r3.fit_cam = None;
         app.r3.cam = Camera { pos: [0., -300., 260.], yaw: 0., pitch: -0.65 };
         let ctx = egui::Context::default();
         let size = Vec2::new(900.0, 600.0);

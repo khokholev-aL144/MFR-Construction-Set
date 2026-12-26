@@ -1,3 +1,308 @@
+# MFR Construction Set 4.0.0 (26.12.2026)
+
+Render window: exterior cells and loading speed.
+- Fixed a bug of versions 3.9.8 and 3.9.9: in exterior cells the landscape was drawn as huge coloured stripes across the screen. Water and the placeholder boxes of objects without a model were distorted too. Plugins were not affected.
+- Cells load faster: textures are unpacked in the background and models get more time in every frame. Until its texture is ready, a part is shown without it.
+- When you move to a neighbouring exterior cell, the models and textures already loaded stay, and only new ones are loaded.
+- The camera stands at the cell being loaded at once instead of waiting at the old place. If you turn or move the view while loading, it stays that way. Fly mode is available before loading ends.
+
+# MFR Construction Set 3.9.9 (26.12.2026)
+
+Saving a plugin together with its resources.
+- New File → Save as ZIP with Resources, right under Save As. It asks where to save and builds a .zip archive: the plugin file and, beside it, the Meshes, Textures, Icons, BookArt, Sound, Music and Video folders with the same subfolders as in Data Files.
+- The archive holds everything the plugin's records refer to: models with their animation, the textures of those models, icons, book pictures, sounds, dialogue voices, and the sounds, music and videos named in scripts. Files stored in the BSA archives of mods are taken too.
+- Files of the game itself are not added. When a file is not found, the window shows its path and the record that refers to it.
+- The window shows a progress bar with the percentage beside it, and the number of files and size per folder. Packing can be stopped, and the finished archive can be shown in its folder.
+- The plugin goes into the archive with your current edits. The plugin file itself and the Data Files folder are not changed.
+- The item is available only when an active plugin is loaded.
+
+Data Files.
+- Besides Morrowind, Tribunal and Bloodmoon, the Master dates button now sets the dates of Tamriel_Data, Cyr_Main, Sky_Main, TR_Mainland and MFR when they are in Data Files. The list takes this order at once, and the bottom of the window names the files whose dates were set.
+
+# MFR Construction Set 3.9.8 (25.12.2026)
+
+Render window, Test Models and Organize Resources.
+- Model parts that always face the viewer in the game (the glow of lamps and crystals, portal mist) now turn to the camera both in the render window and in the model preview. Before, they lay flat or could not be seen.
+- The glow layer of a texture is drawn, and vertex alpha fades the edges of translucent parts (clouds, mist).
+- Translucent objects are drawn from far to near. A sky dome no longer hides glow and mist inside the cell, and the dome itself is not cut off by the view distance.
+- The selection outline does not trace the glow.
+- A texture missing from its own folder is taken by file name from the Textures root, as in the game.
+- Test Models also reports missing textures, with the model name and the texture path.
+- Organize Resources: after the old files are moved, all folders left empty are deleted. Nested empty folders, Thumbs.db, desktop.ini and the read-only mark no longer prevent this. The window reports how many folders were deleted.
+
+# MFR Construction Set 3.9.7 (25.12.2026)
+
+Interior Generator: the Imperial branch. Towns have five themes, the fort has four, each with House and Dungeon modes. The furnishing is taken from 65 interiors of the game.
+- Imperial towns (plaster) style:
+  - Cottage: a ready shell from the game, some with a loft or a basement.
+  - Two-storey house: rooms, stairs and a fireplace.
+  - Shop with a choice of goods: smith, pawnbroker, general goods, clothier, alchemist, books, enchanter.
+  - Tavern: a hall with a counter, tables, a kitchen and guest rooms.
+  - Guard tower: a ready shell with floors and stairs.
+- Imperial fort style:
+  - Garrison: bunks in a row, tables, weapon racks. Every bedroom has a bunk.
+  - Prison: a guard room and a corridor of cells, each with its own door.
+  - Mission and office: a reception with desks, and living rooms.
+  - Chapel: a prayer hall with an altar and rows of benches, and a priest's room.
+- One fireplace per house, on the top floor at an outer wall, and not in front of a window where possible.
+- Wall lamps hang on the wall at their own height, and dark cells are lit.
+- A trapdoor in a ready shell leads only inside the same house.
+
+# MFR Construction Set 3.9.6 (25.12.2026)
+
+Interior Generator: Redoran now has seven themes, each with House and Dungeon modes.
+- Guard tower: a two-floor tower in the game's ready shell, with bunks, weapon racks and supplies.
+- Tavern: the game's ready tavern shells with a hall, a counter, a basement and guest rooms.
+- House under Skar: rooms of large pieces with partitions, as in the houses inside the shell.
+- Shop with a choice of goods: smith, pawnbroker, general goods, clothier, alchemist, books, enchanter. The items on the shelves are taken from the game's shops.
+- Manor: a large hall and living rooms with partitions.
+- Guard quarters: a passage with bedrooms on both sides, each with its own door.
+- The furnishing is taken from 43 interiors of the game.
+- Tapestries hang on partitions, at most one on each side. Large Redoran rooms and corridors have no dark cells.
+- Redoran dungeons are created about twice as fast.
+
+# MFR Construction Set 3.9.5 (25.12.2026)
+
+Interior Generator.
+- Redoran: the style now has themes. The first one is Hut, with House and Dungeon modes.
+- House: the game's ready hut shell is placed, with one or two floors, a door, stairs and windows, and the furnishing is put together anew each time: a hearth, a bed, a table with dishes, shelves, chests, baskets, lanterns and rugs. Every place and the stairs can be reached.
+- Dungeon: Redoran rooms and corridors with hut furniture, one hearth in each room.
+- The furnishing is taken from 30 huts of the game.
+- The former Redoran furnishing (large rooms) is now the Manor theme.
+- All styles: a lantern hanging on a roped pole is no longer removed by the check as an item without support.
+
+# MFR Construction Set 3.9.4 (25.12.2026)
+
+Interior Generator.
+- Hlaalu: a new Guard tower theme with House and Dungeon modes. By default it is a tower of three floors with one room each: a bunk, a table with chairs, a bookcase, shelves with dishes and weapon racks. The number of floors and rooms and the room size can be set. Items is on from the start, so that the racks are not empty.
+- The furnishing is taken from the game's guard quarters.
+- Hlaalu, smith's shop: weapon racks are placed as a group together with their weapons, as in the game, instead of one by one.
+- All styles: a weapon hanging on a rack is no longer removed by the check as an item without support.
+
+# MFR Construction Set 3.9.3 (25.12.2026)
+
+Use Report.
+- When several reports are open, clicks and double-clicks work in each of them. Before, only one of them received the clicks, even if it was hidden under another window.
+- Calling it again for the same object updates and raises the open report instead of creating a second one.
+- Double-clicking a creature sound, race, class, faction or another record edited in a list window opens that window on the record. Before, an empty form opened.
+
+Record forms.
+- The same fix for tables (inventory, leveled lists, skills, faction ranks and reactions, region sounds) when two forms of the same kind are open.
+
+# MFR Construction Set 3.9.2 (24.12.2026)
+
+Search & Replace (Ctrl+H).
+- If an object is not placed in any cell, the "Placed objects" checkbox does not get in the way: leveled lists, containers and inventories are changed as they are without it, and the preview says so.
+- If there is nothing to replace, the window itself gives the reason: what was searched for, where, and why it did not fit (for example, a static cannot go into a leveled list).
+- The window opens with the IDs of the last replacement.
+
+ID pickers in all windows.
+- Opening a list clears the previous filter, and typing goes straight to the filter field. Before, on a second opening the keys could go to the window under the list.
+
+# MFR Construction Set 3.9.1 (24.12.2026)
+
+Interior Generator.
+- Hlaalu: a new Farm theme with House and Dungeon modes. By default it is one room: a bed, a plain table with stools, and barrels, sacks and baskets of supplies. The number and size of rooms can be set.
+- The furnishing is taken from the game's farmhouses.
+- Hlaalu, all themes: chests, sacks and barrels stay the same as in the game's locations and are not swapped for records with unrelated loot.
+
+# MFR Construction Set 3.9.0 (24.12.2026)
+
+Interior Generator.
+- Hlaalu: new Manor and Tavern themes. Like the house, they have House and Dungeon modes.
+- Manor: two floors, a spacious parlor with laid tables and a rug at the entrance, bedrooms in the other rooms, rich furniture.
+- Tavern: a large hall at the entrance with a counter, stools and tables, and drinks on the counter. The other rooms hold guest beds, shelves and supplies.
+- The first room has its own Hall side setting.
+- The furnishing is taken from the game's manors and taverns, including halls built of large pieces. Merchants and item owners are not placed.
+
+# MFR Construction Set 3.8.9 (23.12.2026)
+
+Interior Generator.
+- Hlaalu: a new Shop theme and a Goods list: smith, pawnbroker, general goods, clothier, alchemist, books, enchanter. Like the house, it has House and Dungeon modes.
+- The room at the entrance becomes the sales room, with a counter, room for the merchant behind it and shelves of goods. The owner's bed, table and belongings stand in the other rooms.
+- Counters, shelves and furniture are taken from the game's shops, and the shelves hold goods of the chosen kind. Both sides of the counter can be reached, and nothing is placed right up against it.
+- For a shop, Items are switched on in the furnishing at once, because the shelves would be empty without them. Merchants and item owners are not placed.
+
+# MFR Construction Set 3.8.8 (23.12.2026)
+
+Dialogue.
+- Several responses can be selected in the table: Ctrl, Shift, Ctrl+A.
+- New Replace ID command in the response context menu changes the speaker, race, class, faction, cell or player faction of the selected responses, the whole topic or all topics. The number of responses is shown first, and one Ctrl+Z undoes the whole replacement.
+- Fixed: when a new topic was marked as deleted before saving, its responses stayed in the plugin and ended up in the neighbouring topic. Now they are removed with the topic.
+- The topic deletion window explains what happens to the topic's responses.
+
+Plugin cleaning.
+- Fixed: a topic header identical to the master was cut out even when the plugin had its own responses under it.
+
+# MFR Construction Set 3.8.7 (23.12.2026)
+
+Interior Generator.
+- Hlaalu, Townsfolk house: two modes. House builds rooms next to each other as before, Dungeon adds corridors, junctions and dead ends with the same furnishing.
+- One wall of one piece holds at most one tapestry. Beams, posts and walls no longer cut through the cloth.
+- Rugs do not run into walls, and lanterns hang from the ceiling of the piece they are in.
+- Fixed: in grid styles furniture and dishes could stand on the roof of a room.
+- All cave styles: a new Grotto (underwater) theme with seaweed, shells and bubbles, without Dwemer statics. The cell is flooded on creation; a checkbox turns this off.
+- Styles that have their own themes no longer offer the Any theme.
+
+# MFR Construction Set 3.8.6 (23.12.2026)
+
+Dialogue.
+- Fixed: the first response in a new topic got the Journal type instead of the type of its topic, and so did the responses added after it. The type of a response now always comes from its topic.
+- Check All lists responses whose type differs from the type of their topic, which finds the ones made by earlier versions.
+
+# MFR Construction Set 3.8.5 (23.12.2026)
+
+Interior generator: Hlaalu houses.
+- The Hlaalu style has its first theme, Townsfolk house. The house is built as in the game: rooms stand next to each other with no maze or empty corridors, the front door opens straight into the first room, and floors (up to five) are joined by a stair.
+- Furnishing is made of places taken from 21 houses of Balmora and the Rethan manor: a bed with a nightstand and a screen, a table with chairs on a rug, a shelf with dishes, a corner with chests and sacks, wall shelves, tapestries, lanterns. The bed is in the room farthest from the entrance, the table nearer to it, and there is always a way to every door and every place.
+- The number of rooms, room size, number of floors, density and variant can be set.
+- Wall shelves of the style no longer disappear in the furnishing check.
+
+Dialogue.
+- The Fun/Var 1–6 columns show the number a condition compares with, also for Not Local, Not Cell, Not ID and the like. In a narrow column the name is shortened and the number stays.
+- New Topic: the field is ready for typing at once, and letters no longer move through the topic list. Enter creates the topic, Esc closes the window.
+
+Editor size.
+- The guide, version history and fallback fonts are stored compressed inside the EXE, and unused code is removed. The EXE is almost a third smaller.
+
+# MFR Construction Set 3.8.4 (23.12.2026)
+
+Changing an ID.
+- A new ID of an object, NPC, creature, spell, sound, class, faction, race, region or global variable is now set everywhere the old one was used: in cells (the object itself, owner, key, trap, soul), inventories, leveled lists, AI packages, dialogue replies and their conditions, result scripts, scripts and other records.
+- Changed scripts are recompiled automatically. A script that does not compile keeps the old ID, and the editor names the script, the line and the error.
+- A list of the places found opens before the change. One checkbox includes or excludes records of masters: the masters stay unchanged, the active plugin gets copies. The whole change is undone with one Ctrl+Z.
+- The kind of ID matters: changing the ID of an NPC leaves a class or faction with the same name alone. Script comments and message texts also stay as they were.
+
+Data Files.
+- The author and description of master files can now be edited too. Only the header changes, the file date is kept, and a backup is made before writing.
+
+Fixed.
+- Pressing OK in Data Files with nothing checked crashed the editor. It now asks to select at least one plugin.
+- Editing the properties of a master's cell and painting regions no longer copy the objects of that cell into the plugin, where they became second instances.
+
+# MFR Construction Set 3.8.3 (23.12.2026)
+
+Organize Resources.
+- New Old Files button: after the layout is applied and the plugin is saved, the editor finds the former locations of the organized files and moves them to a backup folder beside itself. Folders left empty are removed.
+- Files that something else uses (another plugin, mesh or script) stay where they are, and the window shows what needs them.
+
+Dialogue.
+- The sound button shows the path of the file attached to the reply. The path is red if the file is not in the data folders or archives. A reply without a sound keeps the Sound Filename label.
+
+Reports.
+- Text reports from checks and from Compare Dialogue Conditions are saved beside the editor without asking for a folder. A new report replaces the previous one with the same name.
+
+# MFR Construction Set 3.8.2 (23.12.2026)
+
+Render window.
+- Meshes with DXT1 textures show transparency: drawings, fringed rugs, grates and foliage no longer sit on a black background. Previews and icons are fixed too.
+
+Organize Resources.
+- Missing and unreadable files no longer block the layout. They stay as they are and are listed on the new Notes tab.
+- If a texture is not at the path stored in the mesh but exists in a nearby folder of the same mod, the path is fixed in the copied mesh.
+- If an identical texture or icon already has the wanted name, no second copy is made and references point to it.
+- The reason why Apply Layout is unavailable is shown next to the button.
+- Name collisions show which file got which name and whether anything needs to be done.
+
+# MFR Construction Set 3.8.1 (22.12.2026)
+
+Interior generator: ore mines (ebony, glass, diamond, adamantium) were compared with the mines of the game.
+- Ore veins sit in the walls one by one, and ebony, glass and adamantium veins each have their own glow in front. Before, there were almost no veins. They go to dead ends and halls first, and the way past a vein stays clear.
+- The mine gets large rounded chambers, as in the egg mines.
+- In about half of the mines rails run along the longest tunnel, with slopes, end stops and a cart.
+- There are fewer crates and barrels: a mine has one store room, and dead ends get only a few.
+
+Style file: new keys theme_vein and theme_rail. A file saved by the previous version has to be saved again.
+
+# MFR Construction Set 3.8.0 (22.12.2026)
+
+Interior generator: egg mines were compared with the egg mines of the game.
+- The mine gets large rounded chambers copied as a whole from the caves of the game and joined to the tunnels. Before, a mine was made almost entirely of corridors.
+- Eggs lie in clutches of 5–6 under a single glow, and there are no lone eggs any more. Clutches do not block the way.
+- Vines hang from the vault almost to the floor, as many as in the game, and the upper end of each goes into the vault.
+- If creatures are enabled, a kwama queen stands in an open spot of a far hall with the clutches around her. A mine with no suitable hall may have no queen.
+
+Style file: new keys chambers, theme_chambers, theme_nest and theme_hang. A file saved by the previous version has to be saved again.
+
+# MFR Construction Set 3.7.9 (22.12.2026)
+
+Interior generator: Sixth House caves were compared with the Sixth House caves of the game.
+- One of the halls gets a shrine copied as a whole from a cave of the game: the platform, the altar with its ash statue, the candles and, where the game has them, ash pillars, banners and braziers.
+- The cave also gets the frame with all six bells, as in the game: on its own platform, on the floor or next to the shrine. A cave with no suitable hall may have no shrine or no bells.
+- A second altar and bells without their frame no longer appear.
+- Large halls are more common, and there are more rocks, lights and furnishings.
+- The way through the hall with the shrine stays clear.
+
+Object data window.
+- The data of NPCs, creatures, statics and body parts no longer has any owner setting, so that they cannot be bound by mistake. A wrong binding that already exists is shown by the "Check All" report.
+
+Style file: a new key theme_halls, and a theme may have several theme_camp lines. A file saved by the previous version has to be saved again.
+
+# MFR Construction Set 3.7.8 (22.12.2026)
+
+Interior generator: mages' caves were compared with the mages' caves of the game.
+- Large glowing crystals grow in clusters by the walls: slightly tilted, with mushrooms at the base and a blue light nearby.
+- One of the halls gets a mage's dwelling copied as a whole from a cave of the game: a bed, a table, urns, screens and, where there is one, the platform. The way through the hall stays clear. A cave with no suitable place may have no dwelling.
+- There are more mushrooms, and foreign crates and barrels are replaced with the urns and crates usual for mages.
+
+Render Window.
+- Double-clicking one of the selected objects opens its data and keeps the others selected, so Apply to Selection affects all of them. Ctrl works as before.
+- Apply to Selection assigns an owner only to items, containers, doors, activators and lights. NPCs, creatures, creature lists and statics are skipped, and the status bar shows how many.
+
+Error checks.
+- Check All reports an owner, faction or global variable on placed NPCs, creatures, statics and body parts: such a link is usually the trace of a mixed-up ID.
+- The data of such an object shows the wrong owner; clearing the check box and pressing Save removes it.
+
+Style file: new keys theme_cluster and theme_camp. A file from the previous version has to be saved again.
+
+# MFR Construction Set 3.7.7 (22.12.2026)
+
+Interior generator, caves: objects no longer float or sink.
+- Mushrooms stand on their stems. Some used to be placed by the middle of the model and sank up to the cap.
+- On a slope, support is looked for under the base of an object, not under its whole bounding box, so the bottom touches the floor on every side. Scattered objects are not placed where it is too steep.
+- A pole torch is planted in the floor and no longer "rests" on grass.
+- Added crates and barrels are lowered to the floor again after being moved away from a wall.
+- Plank doors come with their rock frame and threshold, as in the game's caves. A door without a frame is not left in the middle of a hall.
+
+Style file: door frames were added to decor_keep of the caves. A file from the previous version has to be saved again.
+
+# MFR Construction Set 3.7.6 (22.12.2026)
+
+Interior generator, caves: the results were compared with the game's bandit caves by layout, furnishing and pictures taken from the same spots.
+- Caves lead down. Sloped passages and halls with openings at different heights are now ordinary pieces; before, they were not used within one level and caves came out flat.
+- Pieces and dead ends are picked as often as in the game's caves. The default size is 18 pieces instead of 30.
+- One exit, with a door in it (set its destination by hand, as for any door).
+- Each piece is furnished with one whole snapshot from the game instead of a mix of three. Furnishing comes mostly from two or three caves, so a camp looks consistent. The same hall is not repeated while there are others.
+- Rocks, boulders, stalactites and stone columns are placed as in the game; those from caves of another rock type are replaced with the chosen style's rock.
+- Bedrolls, plank doors in frames along passages, wooden ramps and steps now appear.
+- Furnishing is also taken from the bottom of deep halls, not only from passage level.
+- Unlit places get a light more often.
+- The deep pit meant for water is no longer used: without water it has no bottom.
+
+These rules apply to all cave themes, but only the bandit one has been compared with the game so far.
+
+Style file: new keys slopes, descend, count, mount (described at the top of the file). A file from the previous version has to be saved again.
+
+# MFR Construction Set 3.7.5 (22.12.2026)
+
+Interior generator, caves (all five piece sets):
+- Themes take their furnishing from exact lists of locations: Sixth House lairs, egg mines, bandit caves, mages' caves, ebony, glass and diamond mines. If the loaded files have none of these locations, the theme is still recognised by cell contents.
+- The diamond mine is also furnished from the other ore mines, with their veins replaced by diamond ones.
+- Egg mines get no items that never reach three copies in any single mine. Golden eggs are never placed. An item found in only one location of a long list is not used either.
+- Mushrooms no longer grow inside each other. Ore mines and Sixth House lairs have no scattered mushrooms, and egg mines have eggs along the walls instead.
+- A campfire is placed only where there is free space around it: not in a narrow passage and not at an opening.
+- Decking (platforms, steps, railings, pilings) is placed whole or not at all, together with everything that stood on it.
+- Sacks, chests and small items do not hang over a platform edge, a rug does not hang between platforms, and other items do not stick through the decking.
+- Dead ends and large halls are not left empty: if almost nothing remains there after the check, items of the chosen theme are added along the walls.
+- A flooded part of a location no longer excludes the whole location from the samples.
+
+Style file: new keys cave, deck, open, fill, theme_cells, theme_rare, theme_swap, theme_scatter, theme_fill and shared lines [@name] / use (described at the top of the file). A file from the previous version has to be saved again.
+
+Editor check:
+- The generator keeps each model in memory once instead of one copy per opened style.
+- "Reload styles" during style analysis restarts the analysis instead of finishing it with the old lines of the file.
+- Added a check with damaged plugins: truncated files and corrupted bytes do not crash opening and record parsing.
+
 # MFR Construction Set 3.7.4 (21.12.2026)
 
 Interior generator:

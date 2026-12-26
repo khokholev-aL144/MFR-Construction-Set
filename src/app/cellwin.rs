@@ -90,12 +90,6 @@ fn ensure_atmo(v: &mut Value) {
     }
 }
 
-fn cell_title(rec: &Rec) -> String {
-    if rec.extra.is_empty() { rec.id.clone() } else {
-        let xy = rec.extra.split(',').map(|s| s.trim()).collect::<Vec<_>>().join(", ");
-        if rec.id.is_empty() { format!("({xy})") } else { format!("{} - ({xy})", rec.id) }
-    }
-}
 
 impl App {
     /// открывает Interior Cell или Exterior Cell по типу ячейки (внутренняя ячейка не имеет координат)
@@ -337,7 +331,9 @@ impl App {
         }
         if apply {
             if let Some(c) = ce.as_mut() {
-                let (f, r, v) = (c.file, c.rec, c.value.clone());
+                let (f, r, mut v) = (c.file, c.rec, c.value.clone());
+                // копия ячейки мастера в плагине несёт только свои поля: чужие объекты в ней стали бы новыми, вторыми
+                if self.active != Some(f) { v["references"] = json!([]); }
                 if let Some((nf, nr)) = self.edit_commit(f, r, v) {
                     c.file = nf; c.rec = nr; c.dirty = false;
                     if let Ok(nv) = self.files[nf].record_json(nr) { c.value = nv; }

@@ -1,11 +1,24 @@
 //! таблица с фиксированной шапкой, изменяемой шириной колонок и одним скроллом (вертикальный + горизонтальный) по краям области
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextStyle, Ui, Vec2};
 
-pub struct GCell { pub text: String, pub color: Option<Color32>, pub strike: bool, pub icon: Option<egui::TextureId>, pub bg: Option<Color32> }
-impl GCell { pub fn new(t: impl Into<String>) -> GCell { GCell { text: t.into(), color: None, strike: false, icon: None, bg: None } } }
+pub struct GCell { pub text: String, pub color: Option<Color32>, pub strike: bool, pub icon: Option<egui::TextureId>, pub bg: Option<Color32>,
+    /// сколько последних байт текста видно всегда: в узком столбце сокращается то, что перед ними
+    pub tail: usize }
+impl GCell { pub fn new(t: impl Into<String>) -> GCell { GCell { text: t.into(), color: None, strike: false, icon: None, bg: None, tail: 0 } } }
 
 #[derive(Default)]
 pub struct GridOut { pub drag: Option<usize>, pub click: Option<usize>, pub dbl: Option<usize>, pub sort: Option<usize>, pub hover: Option<usize>, pub key: bool }
+
+/// текст ячейки по ширине столбца: лишнее заменяется многоточием, последние `tail` байт остаются
+fn fit_tail(ui: &Ui, text: &str, tail: usize, font: &FontId, w: f32) -> String {
+    if tail == 0 || tail >= text.len() { return fit(ui, text, font, w); }
+    let width = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::BLACK).size().x);
+    let (head, end) = text.split_at(text.len() - tail);
+    if width(text) <= w { return text.to_string(); }
+    let left = w - width(end);
+    if left < 24.0 { return fit(ui, text, font, w); }
+    fit(ui, head, font, left) + end
+}
 
 fn fit(ui: &Ui, text: &str, font: &FontId, w: f32) -> String {
     if text.is_empty() || w <= 6.0 { return String::new(); }
@@ -113,7 +126,9 @@ pub fn grid(ui: &mut Ui, id: egui::Id, size: Vec2, heads: &[String], defaults: &
     let font = ui.style().text_styles[&TextStyle::Body].clone();
     let vis = ui.visuals().clone();
     let grid_col = if vis.dark_mode { Color32::from_gray(80) } else { Color32::from_gray(215) };
-    let ctx_id = id.with("ctxrow");
+    // одинаковые таблицы двух открытых окон (два Use Report) не должны делить ID нажатий: egui отдаёт их только одному окну
+    let hit_id = id.with(ui.layer_id());
+    let ctx_id = hit_id.with("ctxrow");
     // «разлиновка» как у списков TES CS: линии строк идут и по пустому месту, вокруг утопленная рамка
     let hl: bool = ui.data(|d| d.get_temp::<bool>(id.with("hlines"))).unwrap_or(false);
     // шапка стоит отдельно над областью прокрутки: строки не могут оказаться под ней
@@ -173,7 +188,7 @@ pub fn grid(ui: &mut Ui, id: egui::Id, size: Vec2, heads: &[String], defaults: &
                 // строки
                 let body = Rect::from_min_size(origin, Vec2::new(total_w, (n as f32 * row_h).max(vp.height())));
                 let blank_ok: bool = ui.data(|d| d.get_temp::<bool>(id.with("blank_menu"))).unwrap_or(false);
-                let resp = ui.interact(body, id.with("body"), Sense::click_and_drag());
+                let resp = ui.interact(body, hit_id.with("body"), Sense::click_and_drag());
                 if resp.drag_started() { if let Some(r) = ui.input(|i| i.pointer.press_origin()).and_then(row_at_pos(body, row_h, n)) { out.drag = Some(r); } }
                 let row_at = |p: Pos2| -> Option<usize> { let r = ((p.y - body.min.y) / row_h).floor(); if r >= 0.0 && (r as usize) < n { Some(r as usize) } else { None } };
                 if let Some(p) = resp.hover_pos() { out.hover = row_at(p); }
@@ -196,7 +211,7 @@ pub fn grid(ui: &mut Ui, id: egui::Id, size: Vec2, heads: &[String], defaults: &
                         if !sel { if let Some(b) = g.bg { painter.rect_filled(cr, 0.0, b); } }
                         let col = if sel { vis.selection.stroke.color } else { g.color.unwrap_or(if plain { Color32::BLACK } else { vis.text_color() }) };
                         let ioff = if g.icon.is_some() { 20.0 } else { 0.0 };
-                        let t = fit(ui, &g.text, &font, cr.width() - 8.0 - ioff);
+                        let t = fit_tail(ui, &g.text, g.tail, &font, cr.width() - 8.0 - ioff);
                         let pos = Pos2::new(cr.min.x + 4.0 + ioff, cr.center().y);
                         if let Some(tid) = g.icon {
                             let ir = super::icons::snap(ui.ctx(), Pos2::new(cr.min.x + 11.0, cr.center().y));
@@ -235,11 +250,11 @@ pub fn grid(ui: &mut Ui, id: egui::Id, size: Vec2, heads: &[String], defaults: &
                     let tt = fit(ui, &t, &font, cr.width() - 8.0);
                     painter.with_clip_rect(cr.intersect(ui.clip_rect())).text(Pos2::new(cr.min.x + 4.0, cr.center().y), Align2::LEFT_CENTER, &tt, font.clone(), vis.text_color());
                     if c > 0 { painter.line_segment([Pos2::new(cr.min.x, cr.min.y + 2.0), Pos2::new(cr.min.x, cr.max.y - 2.0)], Stroke::new(1.0, Color32::from_gray(160))); }
-                    let hresp = ui.interact(Rect::from_min_max(cr.min, Pos2::new(cr.max.x - 3.0, cr.max.y)).intersect(clip), id.with(("head", c)), Sense::click());
+                    let hresp = ui.interact(Rect::from_min_max(cr.min, Pos2::new(cr.max.x - 3.0, cr.max.y)).intersect(clip), hit_id.with(("head", c)), Sense::click());
                     if hresp.clicked() { out.sort = Some(c); }
                     if c + 1 < widths.len() {
                         let grip = Rect::from_min_max(Pos2::new(cr.max.x - 3.0, cr.min.y), Pos2::new(cr.max.x + 3.0, cr.max.y));
-                        let gr = ui.interact(grip.intersect(clip), id.with(("grip", c)), Sense::drag());
+                        let gr = ui.interact(grip.intersect(clip), hit_id.with(("grip", c)), Sense::drag());
                         if gr.hovered() || gr.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn); }
                         if gr.dragged() { widths[c] = (widths[c] + gr.drag_delta().x).max(24.0); }
                     }

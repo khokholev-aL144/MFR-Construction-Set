@@ -23,14 +23,15 @@
 - **Поиск и замена.** Поиск экземпляров, текста и мешей (в том числе по строке из BetaComment.txt), замена объектов в ячейках, списках, контейнерах и инвентарях, отчёт «Где используется».
 - **Диалоги и скрипты.** Редактор диалогов с гиперссылками, свой компилятор MWScript.
 - **Инструменты для плагинов.** Сравнение, очистка и слияние плагинов, обновление реф-индексов (FRMR), перенос записей между плагинами, поиск лишних записей, просмотр и восстановление удалённых объектов мастера.
-- **Генератор интерьера (beta).** Собирает комнату или подземелье из модульных деталей одного из 19 стилей игры (двемерские руины, пещеры, родовые гробницы, крепости и другие), с обстановкой, существами и несколькими уровнями.
-- **Ресурсы.** Поиск лишних и дублирующихся ресурсов, отсутствующих текстур, правка путей текстур в NIF, перезагрузка ресурсов без перезапуска.
+- **Генератор интерьера (beta).** Собирает комнату, дом или подземелье из модульных деталей одного из 19 стилей игры (двемерские руины, пещеры, родовые гробницы, крепости, дома Хлаалу и Редорана, имперские города и форты), с обстановкой, существами и несколькими уровнями.
+- **Ресурсы.** Поиск лишних и дублирующихся ресурсов, отсутствующих текстур, правка путей текстур в NIF, перезагрузка ресурсов без перезапуска. Сохранение плагина в ZIP вместе с его ресурсами.
+- **Смена ID.** Новый ID ставится везде, где использовался старый: в ячейках, инвентарях, списках, диалогах и скриптах.
 
 Подробное руководство встроено в редактор («Справка → Руководство пользователя»), его можно [читать на GitHub](USER_GUIDE_ru.md).
 
 ### Версии
 
-Текущая версия — **3.7.4** (21.12.2026). Полная история изменений с версии 0.1.0 — в [CHANGELOG.md](CHANGELOG.md) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
+Текущая версия — **4.0.0** (26.12.2026). Полная история изменений с версии 0.1.0 — в [CHANGELOG.md](CHANGELOG.md) и в редакторе: «Справка → О программе → История версий». Каждый выпуск с описанием изменений публикуется в [Releases](../../releases).
 
 ### Сборка из исходников
 
@@ -66,6 +67,8 @@ cargo build --target x86_64-pc-windows-gnu --release --bin MFRCS --locked
 
 В `vendor/` лежат сторонние библиотеки со своими лицензиями: [tes3](vendor/mfrjson/tes3/LICENSE) © Greatness7 (MIT), изменённые [egui-winit](vendor/egui-winit/) и [egui](vendor/egui/) (MIT/Apache-2.0).
 
+В `assets/fonts/` лежат запасные шрифты Hack, Ubuntu Light, Noto Emoji и emoji-icon-font, их лицензии там же.
+
 Morrowind и The Elder Scrolls — торговые марки ZeniMax Media Inc. Проект не связан с Bethesda Softworks и ZeniMax. Игровые файлы в репозиторий не входят.
 
 ---
@@ -89,14 +92,15 @@ Get `MFRCS.exe` from [Releases](../../releases). No installation needed: put the
 - **Search and replace.** Find references, text and meshes (including a BetaComment.txt line), replace objects in cells, leveled lists, containers and inventories, Use Info report.
 - **Dialogue and scripts.** Dialogue editor with hyperlinks, own MWScript compiler.
 - **Plugin tools.** Compare, clean and merge plugins, update reference indices (FRMR), move records between plugins, find unused records, view and restore deleted master objects.
-- **Interior Generator (beta).** Builds a room or a dungeon from the modular pieces of one of 19 game styles (Dwemer ruins, caves, ancestral tombs, strongholds and more), with furnishing, creatures and several levels.
-- **Resources.** Find unused and duplicate resources and missing textures, edit texture paths in NIF files, reload resources without restarting.
+- **Interior Generator (beta).** Builds a room, a house or a dungeon from the modular pieces of one of 19 game styles (Dwemer ruins, caves, ancestral tombs, strongholds, Hlaalu and Redoran houses, Imperial towns and forts), with furnishing, creatures and several levels.
+- **Resources.** Find unused and duplicate resources and missing textures, edit texture paths in NIF files, reload resources without restarting. Save a plugin as a ZIP together with its resources.
+- **Changing an ID.** The new ID is set everywhere the old one was used: cells, inventories, leveled lists, dialogue and scripts.
 
 The full user guide is built into the editor (Help → User Guide); [read it on GitHub](USER_GUIDE_en.md).
 
 ### Versions
 
-Current version: **3.7.4** (2026-12-21). The full history since 0.1.0 is in [CHANGELOG_en.md](CHANGELOG_en.md) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
+Current version: **4.0.0** (2026-12-26). The full history since 0.1.0 is in [CHANGELOG_en.md](CHANGELOG_en.md) and in the editor under Help → About → Version history. Every release with its notes is published in [Releases](../../releases).
 
 ### Building from source
 
@@ -131,5 +135,7 @@ For each version, add notes to `hist/CHANGELOG_X.Y.Z.md` and `hist_en/CHANGELOG_
 [MIT](LICENSE) © aL.
 
 `vendor/` contains third-party code under its own licenses: [tes3](vendor/mfrjson/tes3/LICENSE) © Greatness7 (MIT) and modified [egui-winit](vendor/egui-winit/) and [egui](vendor/egui/) (MIT/Apache-2.0).
+
+`assets/fonts/` contains the fallback fonts Hack, Ubuntu Light, Noto Emoji and emoji-icon-font with their licenses.
 
 Morrowind and The Elder Scrolls are trademarks of ZeniMax Media Inc. This project is not affiliated with Bethesda Softworks or ZeniMax. No game files are included.

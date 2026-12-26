@@ -388,34 +388,4 @@ impl App {
         act
     }
 
-    /// список любимых навыков фракции: выбранные идут первыми, клик по строке включает и выключает навык (не больше шести)
-    fn skill_pick_list(&mut self, ui: &mut Ui, l: &Lay, v: &mut Value, a: (f32, f32, f32, f32)) {
-        let rc = l.r(a.0, a.1, a.2, a.3);
-        ui.painter().rect_filled(rc, 0.0, if dark(ui) { Color32::from_gray(28) } else { Color32::WHITE });
-        l.bevel(ui, rc, false);
-        let chosen: Vec<String> = (0..6).map(|i| w::gs(v, &format!("/data/favored_skills/{i}"))).filter(|s| s != "None" && !s.is_empty()).collect();
-        let mut order: Vec<&str> = chosen.iter().filter_map(|c| SKILLS.iter().find(|s| *s == c).copied()).collect();
-        for s in SKILLS.iter() { if !order.contains(s) { order.push(s); } }
-        let rh = l.row_h() * 0.72;
-        let sz = l.sz_font();
-        let mut toggle: Option<&str> = None;
-        let mut cu = ui.new_child(UiBuilder::new().max_rect(rc.shrink(2.0)));
-        cu.set_clip_rect(rc.shrink(2.0));
-        cu.spacing_mut().item_spacing = Vec2::ZERO;
-        egui::ScrollArea::vertical().id_salt("fct_skills").auto_shrink([false, false]).show_rows(&mut cu, rh, order.len(), |ui, range| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for i in range {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), rh), egui::Sense::click());
-                let on = chosen.iter().any(|c| c == order[i]);
-                if on { ui.painter().rect_filled(r, 0.0, ui.visuals().selection.bg_fill); }
-                let col = if on { Color32::WHITE } else { ui.visuals().text_color() };
-                ui.painter().with_clip_rect(r).text(Pos2::new(r.min.x + 3.0, r.center().y), Align2::LEFT_CENTER, self.names.skill(order[i]), FontId::proportional(sz * 0.9), col);
-                if resp.clicked() { toggle = Some(order[i]); }
-            }
-        });
-        if let Some(sk) = toggle {
-            if let Some(i) = (0..6).find(|i| w::gs(v, &format!("/data/favored_skills/{i}")) == sk) { w::set(v, &format!("/data/favored_skills/{i}"), Value::String("None".into())); }
-            else if let Some(i) = (0..6).find(|i| { let g = w::gs(v, &format!("/data/favored_skills/{i}")); g == "None" || g.is_empty() }) { w::set(v, &format!("/data/favored_skills/{i}"), Value::String(sk.into())); }
-        }
-    }
 }

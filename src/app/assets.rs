@@ -250,20 +250,35 @@ impl Assets {
         Err(format!("notfound:{kind}\\{rel}"))
     }
 
-    /// текстура модели как массив RGBA (для превью)
-    pub fn rgba(&mut self, kind: &str, rel: &str) -> Option<std::rc::Rc<super::nifview::TexImg>> {
-        let mut rel = rel.replace('/', "\\");
+    fn image_path(rel: &str) -> String {
+        let rel = rel.replace('/', "\\");
         // Some authored NIFs start the standard texture directory with a separator.
         let relative = rel.trim_start_matches('\\');
-        if relative.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("textures\\")) {
-            rel = relative[9..].to_string();
-        }
+        if relative.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("textures\\")) { return relative[9..].to_string(); }
+        rel
+    }
+    /// файлы, где может лежать картинка, в порядке поиска
+    fn image_names(kind: &str, rel: &str) -> Vec<String> {
+        let mut cand = vec![rel.to_owned()];
+        if let Some(dot) = rel.rfind('.') { for ext in ["tga", "dds", "bmp"] { cand.push(format!("{}.{ext}", &rel[..dot])); } }
+        // как в игре: текстура, которой нет в своей папке, берётся по имени файла из корня Textures
+        if kind.eq_ignore_ascii_case("textures") { if let Some((_, file)) = rel.rsplit_once('\\') {
+            if let Some((stem, _)) = file.rsplit_once('.') { cand.push(format!("{stem}.dds")); cand.push(file.to_owned()); cand.push(format!("{stem}.tga")); }
+        } }
+        cand
+    }
+    /// нераспакованный файл текстуры, найденный так же, как в rgba
+    pub(super) fn packed(&mut self, kind: &str, rel: &str) -> Option<Vec<u8>> {
+        Self::image_names(kind, &Self::image_path(rel)).into_iter().find_map(|c| self.read(kind, &c))
+    }
+
+    /// текстура модели как массив RGBA (для превью)
+    pub fn rgba(&mut self, kind: &str, rel: &str) -> Option<std::rc::Rc<super::nifview::TexImg>> {
+        let rel = Self::image_path(rel);
         let key = format!("{kind}\\{rel}").to_lowercase();
         if let Some(t) = self.imgs.get(&key) { return t.clone(); }
-        let mut cand = vec![rel.clone()];
-        if let Some(dot) = rel.rfind('.') { for ext in ["tga", "dds", "bmp"] { cand.push(format!("{}.{ext}", &rel[..dot])); } }
         let mut res = None;
-        for c in cand {
+        for c in Self::image_names(kind, &rel) {
             let Some(bytes) = self.read(kind, &c) else { continue };
             if let Some(t) = decode_tex(&bytes) { res = Some(std::rc::Rc::new(t)); break; }
         }
@@ -332,9 +347,14 @@ impl Assets {
 }
 
 /// распознаёт формат по содержимому, а не по расширению; несжатые DDS разбирает сам
-fn decode_tex(b: &[u8]) -> Option<super::nifview::TexImg> {
+pub(super) fn decode_tex(b: &[u8]) -> Option<super::nifview::TexImg> {
     use super::nifview::TexImg;
     if b.len() > 128 && &b[0..4] == b"DDS " {
+        // DXT1 хранит прозрачный цвет в самих блоках, а библиотека отдаёт его чёрным без альфы: разбираем сами
+        if &b[84..88] == b"DXT1" && u32::from_le_bytes([b[80], b[81], b[82], b[83]]) & 4 != 0 {
+            let size = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+            if let Some(rgba) = bcn(&b[128..], size(16), size(12), b"DXT1") { return Some(TexImg { w: size(16), h: size(12), rgba }); }
+        }
         if let Ok(img) = image::load_from_memory_with_format(b, image::ImageFormat::Dds) {
             let img = img.to_rgba8();
             return Some(TexImg { w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() });
@@ -441,4 +461,21 @@ fn bcn(d: &[u8], w: usize, h: usize, four: &[u8; 4]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn dxt1_keeps_its_transparent_color() {
+    let mut dds = vec![0u8; 128];
+    dds[..4].copy_from_slice(b"DDS ");
+    for (o, v) in [(4usize, 124u32), (8, 0x1007), (12, 4), (16, 4), (76, 32), (80, 4), (108, 0x1000)] { dds[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+    dds[84..88].copy_from_slice(b"DXT1");
+    // color0 <= color1: четвёртый номер палитры — прозрачный; первая строка блока прозрачная, остальные белые
+    dds.extend([0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x55, 0x55, 0x55]);
+    let img = decode_tex(&dds).unwrap();
+    assert!(img.rgba[..16].chunks(4).all(|p| p[3] == 0));
+    assert!(img.rgba[16..].chunks(4).all(|p| p == [255; 4]));
+    // color0 > color1: прозрачности нет
+    dds[128..132].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    assert!(decode_tex(&dds).unwrap().rgba.chunks(4).all(|p| p[3] == 255));
 }

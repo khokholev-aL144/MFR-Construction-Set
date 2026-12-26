@@ -35,6 +35,10 @@ fn snap_step_controls(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclus
 pub enum LK { Race, Class, Birthsign, Faction, Region, Skill, Mgef, Sound, SoundGen }
 
 impl LK {
+    /// окно-список, в котором правится запись этого типа
+    pub fn of(tag: &[u8; 4]) -> Option<LK> {
+        [LK::Race, LK::Class, LK::Birthsign, LK::Faction, LK::Region, LK::Skill, LK::Mgef, LK::Sound, LK::SoundGen].into_iter().find(|k| k.tag() == *tag)
+    }
     pub fn tag(self) -> [u8; 4] {
         *match self { LK::Race => b"RACE", LK::Class => b"CLAS", LK::Birthsign => b"BSGN", LK::Faction => b"FACT", LK::Region => b"REGN", LK::Skill => b"SKIL", LK::Mgef => b"MGEF", LK::Sound => b"SOUN", LK::SoundGen => b"SNDG" }
     }
@@ -188,16 +192,18 @@ impl App {
         let title = lk.title().to_string();
         self.open_tool_kind(lk, Kind::Sel(SelWin { lk, rows, gen: self.gen, sel: None, value: Value::Null, orig: Value::Null, filter: String::new(), err: String::new(), is_new: false, sort: (usize::MAX, false), playable_only: false, reveal: false }), &title, lk.size());
     }
+    /// окно-список типа записи (звук, звук существа, раса, фракция…) открывается на этой записи
     pub(super) fn show_sound_record(&mut self, ctx: &egui::Context, target: (usize, usize)) {
         let (file, record) = target;
+        let Some(lk) = LK::of(&self.files[file].recs[record].tag) else { return };
         let Ok(value) = self.files[file].record_json(record) else { return };
-        let mut rows = self.sel_rows(LK::Sound);
-        if !rows.iter().any(|row| (row.0, row.1) == target) {
+        let mut rows = self.sel_rows(lk);
+        if lk == LK::Sound && !rows.iter().any(|row| (row.0, row.1) == target) {
             rows.push((file, record, sound_columns(&value, &self.files[file].recs[record])));
         }
-        self.open_sel(LK::Sound);
+        self.open_sel(lk);
         let Some(dialog) = self.dlgs.iter_mut().chain(self.pending.iter_mut()).find(|d| {
-            d.open && matches!(&d.kind, Kind::Sel(s) if s.lk == LK::Sound)
+            d.open && matches!(&d.kind, Kind::Sel(s) if s.lk == lk)
         }) else { return };
         let Kind::Sel(sound) = &mut dialog.kind else { return };
         self.raise_req.push(dialog.uid);
@@ -208,10 +214,10 @@ impl App {
             return;
         }
         if sound.value != sound.orig {
-            self.log(tl("Save or revert the current sound before opening another."));
+            self.log(if lk == LK::Sound { tl("Save or revert the current sound before opening another.") } else if super::i18n::is_ru() { "В этом окне есть несохранённые изменения: сохрани или отмени их" } else { "This window has unsaved changes: save or revert them first" });
             return;
         }
-        super::selcs::apply_sort(&mut rows, LK::Sound, sound.sort);
+        super::selcs::apply_sort(&mut rows, lk, sound.sort);
         sound.rows = rows;
         sound.gen = self.gen;
         sound.sel = Some(target);
@@ -408,7 +414,8 @@ impl App {
             if a != Some(f) { g.err = tl("The record belongs to a master file: it cannot be renamed here").to_string(); }
             else if let Ok(mut v) = self.files[f].record_json(r) {
                 v["id"] = Value::String(nid.clone());
-                if self.edit_commit(f, r, v).is_some() { g.err.clear(); self.status = format!("{}: {old} -> {nid}", tl("Renamed")); }
+                g.err.clear();
+                if let Err(e) = self.ask_rename(*b"GLOB", f, r, &old, v, super::idrename::RenameFrom::Globals) { g.err = e; }
             }
         } else if !cancel { g.ren = Some(nid); }
     }
@@ -1252,134 +1259,15 @@ impl App {
             if let Some((f, r)) = s.sel { if self.edit_commit(f, r, s.value.clone()).is_some() { s.orig = s.value.clone(); s.err.clear(); self.names_dirty = true; } }
         } else {
             let (file, rec) = s.sel.filter(|x| x.0 != usize::MAX).unwrap_or((self.active.unwrap_or(0), 0));
-            let mut e = RecEd { file, rec, tag: lk.tag(), value: s.value.clone(), orig: s.orig.clone(), is_new: s.is_new, err: String::new(), sub: 0, rd: None };
+            let mut e = RecEd { file, rec, tag: lk.tag(), value: s.value.clone(), orig: s.orig.clone(), is_new: s.is_new, err: String::new(), sub: RENAME_LIST, rd: None };
             if self.save_rec(&mut e) { s.sel = Some((e.file, e.rec)); s.value = e.value.clone(); s.orig = e.orig; s.is_new = false; s.err.clear(); } else { s.err = e.err; }
         }
     }
 
     // ---------- формы ----------
-    fn race_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let sk = skill_opts(self, true);
-        let an = attr_names(self);
-        let spells = self.ids(&[b"SPEL"]);
-        ui.horizontal(|ui| { ui.label(tl("ID")); w::text_lim(ui, v, "/id", 200.0, 31); ui.label(tl("Name")); w::text_lim(ui, v, "/name", 240.0, 31); });
-        ui.horizontal_top(|ui| {
-            w::group(ui, tl("Skill Bonus"), |ui| {
-                let mut tot = 0;
-                for i in 0..7 {
-                    ui.horizontal(|ui| { w::choice(ui, v, &format!("/data/skill_bonuses/skill_{i}"), &sk, 150.0); w::num(ui, v, &format!("/data/skill_bonuses/bonus_{i}"), 40.0); });
-                    tot += w::gi(v, &format!("/data/skill_bonuses/bonus_{i}"));
-                }
-                ui.label(format!("Total: {tot}"));
-            });
-            w::group(ui, tl("Base Attributes"), |ui| {
-                egui::Grid::new("raceattr").show(ui, |ui| {
-                    ui.label(""); ui.label(tl("Male")); ui.label(tl("Female")); ui.end_row();
-                    for (i, k) in ["strength", "intelligence", "willpower", "agility", "speed", "endurance", "personality", "luck"].iter().enumerate() {
-                        ui.label(&an[i]);
-                        w::num(ui, v, &format!("/data/{k}/0"), 40.0);
-                        w::num(ui, v, &format!("/data/{k}/1"), 40.0);
-                        ui.end_row();
-                    }
-                });
-            });
-            w::group(ui, tl("Specials"), |ui| { ui.set_min_width(200.0); str_list(ui, v, "/spells", &spells, "racespells"); });
-        });
-        ui.horizontal(|ui| {
-            ui.label(tl("Male: Height")); w::num(ui, v, "/data/height/0", 50.0); ui.label(tl("Weight")); w::num(ui, v, "/data/weight/0", 50.0);
-            ui.label(tl("Female: Height")); w::num(ui, v, "/data/height/1", 50.0); ui.label(tl("Weight")); w::num(ui, v, "/data/weight/1", 50.0);
-        });
-        ui.horizontal(|ui| { w::flag(ui, v, "/data/flags", "PLAYABLE", tl("Playable")); w::flag(ui, v, "/data/flags", "BEAST_RACE", tl("Beast Race")); });
-        ui.label(tl("Description:"));
-        w::multiline(ui, v, "/description", ui.available_width() - 10.0, 6);
-    }
 
-    fn class_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let sk = skill_opts(self, false);
-        let at = attr_opts(self, false);
-        let sp = spec_opts(self);
-        ui.horizontal(|ui| { ui.label(tl("ID")); w::text_lim(ui, v, "/id", 180.0, 31); ui.label(tl("Name")); w::text_lim(ui, v, "/name", 220.0, 31); });
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.label(tl("Primary Attributes"));
-                w::choice(ui, v, "/data/attribute1", &at, 160.0);
-                w::choice(ui, v, "/data/attribute2", &at, 160.0);
-                ui.label(tl("Specialization"));
-                w::choice(ui, v, "/data/specialization", &sp, 160.0);
-                w::flag(ui, v, "/data/flags", "PLAYABLE", tl("Playable"));
-            });
-            ui.vertical(|ui| { ui.label(tl("Major Skills")); for i in 1..=5 { w::choice(ui, v, &format!("/data/major{i}"), &sk, 160.0); } });
-            ui.vertical(|ui| { ui.label(tl("Minor Skills")); for i in 1..=5 { w::choice(ui, v, &format!("/data/minor{i}"), &sk, 160.0); } });
-        });
-        ui.label(tl("Description:"));
-        w::multiline(ui, v, "/description", ui.available_width() - 10.0, 5);
-        ui.horizontal_top(|ui| {
-            w::group(ui, tl("Auto-Calc Buys / Sells"), |ui| {
-                egui::Grid::new("clsvc").show(ui, |ui| {
-                    let items = [("BARTERS_WEAPONS", "Weapons"), ("BARTERS_LOCKPICKS", "Picks"), ("BARTERS_MISC_ITEMS", "Miscellaneous"), ("BARTERS_ARMOR", "Armor"), ("BARTERS_PROBES", "Probes"), ("OFFERS_SPELLS", "Spells"),
-                        ("BARTERS_BOOKS", "Books"), ("BARTERS_LIGHTS", "Lights"), ("BARTERS_ENCHANTED_ITEMS", "Magic Items"), ("BARTERS_CLOTHING", "Clothing"), ("BARTERS_APPARATUS", "Apparatus"), ("BARTERS_ALCHEMY", "Potions"),
-                        ("BARTERS_INGREDIENTS", "Ingredients"), ("BARTERS_REPAIR_ITEMS", "Repair Items"), ("", "")];
-                    for (i, (k, l)) in items.iter().enumerate() { if !k.is_empty() { w::flag(ui, v, "/data/services", k, l); } else { ui.label(""); } if i % 3 == 2 { ui.end_row(); } }
-                });
-            });
-            w::group(ui, tl("Auto-Calc Other"), |ui| {
-                for (k, l) in [("OFFERS_TRAINING", "Training"), ("OFFERS_SPELLMAKING", "Spellmaking"), ("OFFERS_ENCHANTING", "Enchanting"), ("OFFERS_REPAIRS", "Repair")] { w::flag(ui, v, "/data/services", k, l); }
-            });
-        });
-    }
 
-    fn bsgn_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let spells = self.ids(&[b"SPEL"]);
-        ui.horizontal(|ui| { ui.label(tl("ID")); w::text_lim(ui, v, "/id", 200.0, 31); ui.label(tl("Full Name")); w::text_lim(ui, v, "/name", 260.0, 31); });
-        ui.horizontal(|ui| { ui.label(tl("Texture")); w::text(ui, v, "/texture", 400.0); });
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| { ui.label(tl("Description:")); w::multiline(ui, v, "/description", 360.0, 10); });
-            w::group(ui, tl("Spell Name"), |ui| { ui.set_min_width(260.0); str_list(ui, v, "/spells", &spells, "bsgnsp"); });
-        });
-    }
 
-    fn faction_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let sk = skill_opts(self, false);
-        let at = attr_opts(self, false);
-        let facs = self.ids(&[b"FACT"]);
-        ui.horizontal(|ui| { ui.label(tl("ID")); w::text_lim(ui, v, "/id", 200.0, 31); ui.label(tl("Name")); w::text_lim(ui, v, "/name", 240.0, 31); w::flag(ui, v, "/data/flags", "HIDDEN_FROM_PC", tl("Hidden from PC")); });
-        ui.horizontal(|ui| {
-            ui.label(tl("Favored attributes"));
-            w::choice(ui, v, "/data/favored_attributes/0", &at, 130.0);
-            w::choice(ui, v, "/data/favored_attributes/1", &at, 130.0);
-        });
-        ui.horizontal_wrapped(|ui| { ui.label(tl("Favored skills")); for i in 0..6 { w::choice(ui, v, &format!("/data/favored_skills/{i}"), &sk, 130.0); } });
-        w::group(ui, tl("Ranks"), |ui| {
-            let n = v.pointer("/rank_names").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-            egui::Grid::new("facrank").striped(true).show(ui, |ui| {
-                for h in ["#", "Rank name", "Attr 1", "Attr 2", "Primary skill", "Favored skill", "Reputation"] { ui.label(RichText::new(super::i18n::tld(h)).strong()); }
-                ui.end_row();
-                for i in 0..n.min(10) {
-                    ui.label((i + 1).to_string());
-                    w::text(ui, v, &format!("/rank_names/{i}"), 200.0);
-                    w::num(ui, v, &format!("/data/requirements/{i}/attributes/0"), 40.0);
-                    w::num(ui, v, &format!("/data/requirements/{i}/attributes/1"), 40.0);
-                    w::num(ui, v, &format!("/data/requirements/{i}/primary_skill"), 50.0);
-                    w::num(ui, v, &format!("/data/requirements/{i}/favored_skill"), 50.0);
-                    w::num(ui, v, &format!("/data/requirements/{i}/reputation"), 60.0);
-                    ui.end_row();
-                }
-            });
-        });
-        w::group(ui, tl("Reactions"), |ui| {
-            let n = v.pointer("/reactions").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-            let mut del: Option<usize> = None;
-            for i in 0..n {
-                ui.horizontal(|ui| {
-                    w::id_combo(ui, v, &format!("/reactions/{i}/faction"), &facs, 240.0);
-                    w::num(ui, v, &format!("/reactions/{i}/reaction"), 50.0);
-                    if ui.small_button("x").clicked() { del = Some(i); }
-                });
-            }
-            if let Some(i) = del { if let Some(Value::Array(a)) = v.pointer_mut("/reactions") { a.remove(i); } }
-            if ui.small_button(tl("+ add reaction")).clicked() { if let Some(Value::Array(a)) = v.pointer_mut("/reactions") { a.push(json!({"faction": "", "reaction": 0})); } }
-        });
-    }
 
     fn region_form(&mut self, ui: &mut Ui, v: &mut Value) {
         let sounds = self.ids(&[b"SOUN"]);
@@ -1443,63 +1331,8 @@ impl App {
         w::multiline(ui, v, "/description", ui.available_width() - 10.0, 8);
     }
 
-    fn mgef_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let sounds = self.ids(&[b"SOUN"]);
-        let statics = self.ids(&[b"STAT"]);
-        let en = w::gs(v, "/effect_id");
-        let sc: Vec<(&str, String)> = SCHOOLS.iter().map(|s| (*s, self.names.school(s))).collect();
-        ui.horizontal(|ui| { ui.label(tl("Effect")); ui.label(RichText::new(self.names.effect(&en)).strong()); ui.label(RichText::new(format!("({en})")).weak()); });
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| { ui.label(tl("School")); w::choice(ui, v, "/data/school", &sc, 150.0); });
-                ui.horizontal(|ui| { ui.label(tl("Base Cost")); w::num(ui, v, "/data/base_cost", 80.0); });
-                w::group(ui, tl("Creation Modes"), |ui| { w::flag(ui, v, "/data/flags", "ALLOW_SPELLMAKING", tl("Spellmaking")); w::flag(ui, v, "/data/flags", "ALLOW_ENCHANTING", tl("Enchanting")); });
-                ui.horizontal(|ui| { ui.label(tl("Particle Texture")); w::text(ui, v, "/texture", 200.0); });
-                ui.horizontal(|ui| { ui.label(tl("Effect Icon")); w::text(ui, v, "/icon", 220.0); });
-            });
-            ui.vertical(|ui| {
-                for (t, sk, vk) in [(tl("Casting Effects"), "/cast_sound", "/cast_visual"), (tl("Bolt Effects"), "/bolt_sound", "/bolt_visual"), (tl("Hit Effects"), "/hit_sound", "/hit_visual"), (tl("Area Effects"), "/area_sound", "/area_visual")] {
-                    w::group(ui, t, |ui| {
-                        ui.horizontal(|ui| { ui.label(tl("Sound")); w::id_combo(ui, v, sk, &sounds, 200.0); });
-                        ui.horizontal(|ui| { ui.label(tl("Visual")); w::id_combo(ui, v, vk, &statics, 200.0); });
-                    });
-                }
-            });
-        });
-        ui.horizontal_top(|ui| {
-            w::group(ui, tl("Scale"), |ui| {
-                ui.horizontal(|ui| { ui.label(tl("Speed X")); w::num(ui, v, "/data/speed", 60.0); });
-                ui.horizontal(|ui| { ui.label(tl("Size X")); w::num(ui, v, "/data/size", 60.0); });
-                ui.horizontal(|ui| { ui.label(tl("Size Cap")); w::num(ui, v, "/data/size_cap", 60.0); });
-            });
-            w::group(ui, tl("Lighting Effect"), |ui| {
-                for (i, l) in ["R", "G", "B"].iter().enumerate() { ui.horizontal(|ui| { ui.label(*l); w::num(ui, v, &format!("/data/color/{i}"), 50.0); }); }
-            });
-        });
-        ui.label(tl("Description:"));
-        w::multiline(ui, v, "/description", ui.available_width() - 10.0, 5);
-    }
 
-    fn sound_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        ui.horizontal(|ui| { ui.label(tl("ID")); w::text_lim(ui, v, "/id", 260.0, 31); });
-        ui.horizontal(|ui| { ui.label(tl("Sound file")); w::text(ui, v, "/sound_path", 360.0); });
-        let vol = w::gf(v, "/data/volume") / 255.0;
-        let mut vf = vol as f32;
-        ui.horizontal(|ui| {
-            ui.label(tl("Volume"));
-            if ui.add(egui::DragValue::new(&mut vf).speed(0.01).range(0.0..=1.0).fixed_decimals(2)).on_hover_cursor(egui::CursorIcon::Text).changed() { w::set(v, "/data/volume", json!((vf * 255.0).round() as i64)); }
-        });
-        ui.horizontal(|ui| { ui.label(tl("Min Range")); w::num(ui, v, "/data/range/0", 60.0); ui.label(tl("Max Range")); w::num(ui, v, "/data/range/1", 60.0); });
-    }
 
-    fn sndg_form(&mut self, ui: &mut Ui, v: &mut Value) {
-        let crea = self.ids(&[b"CREA"]);
-        let sounds = self.ids(&[b"SOUN"]);
-        ui.horizontal(|ui| { ui.label(tl("Creature")); w::id_combo(ui, v, "/creature", &crea, 260.0); });
-        ui.horizontal(|ui| { ui.label(tl("Type")); w::choice_s(ui, v, "/sound_gen_type", &SNDG_TYPES, 160.0); });
-        ui.horizontal(|ui| { ui.label(tl("Sound")); w::id_combo(ui, v, "/sound", &sounds, 260.0); });
-        ui.label(RichText::new((if super::i18n::is_ru() { format!("ID будет: {}{:04}", { let c = w::gs(v, "/creature"); if c.is_empty() { "DEFAULT".to_string() } else { c } }, SNDG_TYPES.iter().position(|t| *t == w::gs(v, "/sound_gen_type")).unwrap_or(0)) } else { format!("ID will be: {}{:04}", { let c = w::gs(v, "/creature"); if c.is_empty() { "DEFAULT".to_string() } else { c } }, SNDG_TYPES.iter().position(|t| *t == w::gs(v, "/sound_gen_type")).unwrap_or(0)) })).weak());
-    }
 }
 
 pub const MGEF_VIRTUAL: [(usize, &str); 2] = [(141, "Summon04"), (142, "Summon05")];
@@ -1556,20 +1389,6 @@ fn gmst_make(ty: &str, val: &str) -> Result<Value, String> {
     }
 }
 
-/// список строк (названия заклинаний и т.п.) с добавлением из справочника
-pub fn str_list(ui: &mut Ui, v: &mut Value, p: &str, opts: &[String], salt: &str) {
-    let n = v.pointer(p).and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-    let mut del: Option<usize> = None;
-    for i in 0..n {
-        ui.horizontal(|ui| {
-            w::id_combo(ui, v, &format!("{p}/{i}"), opts, 220.0);
-            if ui.small_button("x").clicked() { del = Some(i); }
-        });
-    }
-    if let Some(i) = del { if let Some(Value::Array(a)) = v.pointer_mut(p) { a.remove(i); } }
-    if ui.small_button(tl("+ add")).clicked() { if let Some(Value::Array(a)) = v.pointer_mut(p) { a.push(Value::String(String::new())); } }
-    let _ = salt;
-}
 
 
 #[cfg(test)]

@@ -101,6 +101,7 @@ pub struct Report { pub info_fixed: usize, pub masters_removed: usize, pub out: 
 
 /// Пишет новый файл: заголовок с новым типом и оставленными мастерами, реплики по выбору, остальное без изменений.
 /// Если dst совпадает с src, исходник сохраняется рядом как .bak (.bak1, ...).
+#[cfg(test)]
 pub fn process(src: &Path, dst: &Path, file_type: u32, keep: &[bool], links: Links, keep_date: bool) -> Result<Report, String> {
     process_with_progress(src, dst, file_type, keep, links, keep_date, |_| {})
 }

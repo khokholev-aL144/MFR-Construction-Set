@@ -228,6 +228,27 @@ fn sigs() -> &'static HashMap<&'static str, &'static str> {
     M.get_or_init(|| SIG.iter().cloned().collect())
 }
 
+/// слово - имя функции скриптов, а не ключевое слово языка
+pub fn is_function(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ops().contains_key(n.as_str())
+        && !matches!(n.as_str(), "begin" | "end" | "short" | "long" | "float" | "set" | "to" | "if" | "else" | "elseif" | "endif" | "while" | "endwhile" | "return" | "->")
+}
+
+/// в аргументе `i` функции `name` (в нижнем регистре) стоит имя, а не число
+pub fn text_arg(name: &str, i: usize) -> bool {
+    if expr_tag(name).is_some() {
+        return i == 0;
+    }
+    if matches!(name, "aifollow" | "aiescort") {
+        return i == 0;
+    }
+    match prof(name) {
+        Some(p) => matches!(p.get(i), Some(P::S | P::SO | P::T | P::A)),
+        None => sigs().get(name).and_then(|s| s.replace('/', "").chars().nth(i)).is_some_and(|c| matches!(c, 'c' | 'S')),
+    }
+}
+
 /// Tag/kind of an expression-form function with a typed argument.
 fn expr_tag(name: &str) -> Option<&'static str> {
     Some(match name {

@@ -295,7 +295,7 @@ impl App {
         let Some((f, r)) = found else { return };
         let v: Vec<f32> = self.st.qs_cam.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         self.r3_load_cell(f, r);
-        if v.len() == 5 { self.r3.qs_cam = Some(super::render::Camera { pos: [v[0], v[1], v[2]], yaw: v[3], pitch: v[4] }); }
+        if v.len() == 5 { self.r3.cam = super::render::Camera { pos: [v[0], v[1], v[2]], yaw: v[3], pitch: v[4] }; self.r3.fit_cam = None; }
     }
 }
 

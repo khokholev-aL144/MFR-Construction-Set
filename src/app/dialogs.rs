@@ -193,7 +193,6 @@ impl Lay {
     /// запись помечена Blocked: все поля формы недоступны для правки (кроме самого флажка Blocked, Save и Cancel), как в CS
     pub fn set_blocked(&self, b: bool) { self.blocked.set(b); }
     pub fn is_locked(&self) -> bool { self.blocked.get() && !self.in_foot.get() }
-    pub fn blocked_flag(&self) -> bool { self.blocked.get() }
 
     pub fn r(&self, x: f32, y: f32, wd: f32, h: f32) -> Rect {
         Rect::from_min_size(Pos2::new(self.o.x + x * self.sx, self.o.y + y * self.sy), Vec2::new(wd * self.sx, h * self.sy))
@@ -368,6 +367,10 @@ impl Lay {
     }
     /// кнопка с длинным текстом (путь к файлу): текст сначала слегка уменьшается, потом обрезается слева («…\\имя.nif»); полный текст в подсказке
     pub fn btn_fit(&self, ui: &mut Ui, x: f32, y: f32, wd: f32, h: f32, t: &str, enabled: bool) -> bool {
+        self.btn_path(ui, x, y, wd, h, t, enabled, None, None)
+    }
+    /// то же с цветом надписи и своей подсказкой
+    pub fn btn_path(&self, ui: &mut Ui, x: f32, y: f32, wd: f32, h: f32, t: &str, enabled: bool, color: Option<egui::Color32>, hint: Option<&str>) -> bool {
         let sz = Vec2::new(wd * self.sx, h * self.sy);
         let avail = (wd * self.sx - 10.0).max(10.0);
         let col = ui.visuals().text_color();
@@ -383,8 +386,10 @@ impl Lay {
         }
         let cut = txt != t;
         let c = self.at(ui, x, y, wd, h, |ui, _| {
-            let r = ui.add_enabled(enabled, egui::Button::new(RichText::new(txt).size(fs)).truncate().min_size(sz));
-            let r = if cut || fs < self.sz { r.on_hover_text(t) } else { r };
+            let mut text = RichText::new(txt).size(fs);
+            if let Some(color) = color { text = text.color(color); }
+            let r = ui.add_enabled(enabled, egui::Button::new(text).truncate().min_size(sz));
+            let r = if let Some(hint) = hint { r.on_hover_text(hint) } else if cut || fs < self.sz { r.on_hover_text(t) } else { r };
             r.clicked()
         });
         self.bevel(ui, self.r(x, y, wd, h), true); c
@@ -587,13 +592,7 @@ impl App {
             self.log(format!("{} {}", tl("The file is inside the archive"), bsa.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
             bsa
         } else { self.log(tl("File not found")); return };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", target.display())).spawn();
-        }
-        #[cfg(not(windows))]
-        let _ = target;
+        show_file(&target);
     }
 
     /// открывает модель в NifSkope: файл с диска как есть, из BSA - временной копией
@@ -1803,4 +1802,15 @@ pub(super) fn icon_frame(p: &egui::Painter, r: Rect) {
     let dark = p.ctx().style().visuals.dark_mode;
     let (fill, line) = if dark { (egui::Color32::from_gray(38), egui::Color32::from_gray(70)) } else { (egui::Color32::from_gray(232), egui::Color32::from_gray(200)) };
     p.rect(r, 3.0, fill, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+}
+
+/// открывает Проводник с выделенным файлом
+pub(super) fn show_file(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }

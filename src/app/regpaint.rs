@@ -153,6 +153,8 @@ impl App {
                 let Some(&(f, r)) = self.ext_cell_map().get(&xy) else { continue };
                 let Ok(mut v) = self.files[f].record_json(r) else { continue };
                 v["region"] = Value::String(reg);
+                // копия ячейки мастера в плагине несёт только свои поля: чужие объекты в ней стали бы новыми, вторыми
+                if self.active != Some(f) { v["references"] = serde_json::json!([]); }
                 if self.edit_commit(f, r, v).is_some() { n += 1; }
             }
             self.status = (if super::i18n::is_ru() { format!("Регионы ячеек изменены: {n}") } else { format!("Cell regions changed: {n}") });

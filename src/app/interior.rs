@@ -15,11 +15,13 @@ pub const DIRS: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
 
 /// геометрия детали без маркеров и коллизии
 #[derive(Clone, Default)]
-pub struct Geom { pub tris: Vec<Tri>, pub min: V3, pub max: V3 }
+pub struct Geom {
+    /// общие для всех копий: модель бочки одна, сколько бы стилей и проверок её ни держало
+    pub tris: std::sync::Arc<Vec<Tri>>, pub min: V3, pub max: V3 }
 
 impl Geom {
     pub fn from_parts(parts: &[super::nifview::RawPart]) -> Geom {
-        let mut g = Geom { tris: vec![], min: [f32::MAX; 3], max: [f32::MIN; 3] };
+        let mut g = Geom { tris: Default::default(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
         for p in parts.iter().filter(|p| !p.coll && !p.bill && !p.mk) {
             for t in p.idx.chunks_exact(3) {
                 let (Some(a), Some(b), Some(c)) = (p.v.get(t[0] as usize), p.v.get(t[1] as usize), p.v.get(t[2] as usize)) else { continue };
@@ -33,18 +35,18 @@ impl Geom {
 
     fn push(&mut self, t: Tri) {
         for v in &t { for k in 0..3 { self.min[k] = self.min[k].min(v[k]); self.max[k] = self.max[k].max(v[k]); } }
-        self.tris.push(t);
+        std::sync::Arc::make_mut(&mut self.tris).push(t);
     }
 
     /// геометрия, поставленная со сдвигом и поворотом (как объект в ячейке)
     pub fn placed(&self, pos: V3, rot: V3) -> Geom {
         let m = obj_matrix(pos, rot, 1.0);
-        let mut g = Geom { tris: Vec::with_capacity(self.tris.len()), min: [f32::MAX; 3], max: [f32::MIN; 3] };
-        for t in &self.tris { g.push([xform_point(&m, t[0]), xform_point(&m, t[1]), xform_point(&m, t[2])]); }
+        let mut g = Geom { tris: std::sync::Arc::new(Vec::with_capacity(self.tris.len())), min: [f32::MAX; 3], max: [f32::MIN; 3] };
+        for t in self.tris.iter() { g.push([xform_point(&m, t[0]), xform_point(&m, t[1]), xform_point(&m, t[2])]); }
         g
     }
 
-    pub fn merge(&mut self, other: &Geom) { for t in &other.tris { self.push(*t); } }
+    pub fn merge(&mut self, other: &Geom) { for t in other.tris.iter() { self.push(*t); } }
 
     pub fn is_empty(&self) -> bool { self.tris.is_empty() }
 }
@@ -52,7 +54,7 @@ impl Geom {
 /// высота пола под точкой: самый верхний обращённый вверх треугольник в полосе `lo..hi`
 pub fn floor_at(g: &Geom, x: f32, y: f32, lo: f32, hi: f32) -> Option<f32> {
     let mut best: Option<f32> = None;
-    for t in &g.tris {
+    for t in g.tris.iter() {
         let (a, b, c) = (t[0], t[1], t[2]);
         let (minx, maxx) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
         let (miny, maxy) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
@@ -238,7 +240,8 @@ impl Piece {
 pub fn make_pieces(kit: &KitDef, geoms: &[(String, Geom)]) -> Vec<Piece> {
     let mut v: Vec<Piece> = geoms.iter().filter(|(id, _)| kit.wants(id)).filter_map(|(id, g)| {
         let (sig, window) = analyze(g, kit.step)?;
-        Some(Piece { id: id.clone(), sig, with: kit.with_of(id), weight: if window.iter().any(|&w| w) { 0.25 } else { 1.0 }, tall: g.max[2] - g.min[2], win: window })
+        let often: f32 = kit.weights.iter().filter(|w| pat_match(&w.0, id)).map(|w| w.1).product();
+        Some(Piece { id: id.clone(), sig, with: kit.with_of(id), weight: often * if window.iter().any(|&w| w) { 0.25 } else { 1.0 }, tall: g.max[2] - g.min[2], win: window })
     }).collect();
     // пол у всех деталей на одной высоте: детали другого уровня (переходы, площадки) отбрасываются
     let mut count: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
@@ -268,10 +271,21 @@ pub struct KitDef {
     pub with: Vec<(String, Vec<String>)>,
     /// дверная рама и её поворот (в четвертях) на северной стороне клетки
     pub jamb: Option<(String, usize)>,
+    /// `partition = деталь`: перегородка между клетками комнаты (темы с `theme_block`)
+    pub partition: String,
+    /// `like = a > b, ...`: детали образцов, которые при снятии обстановки считаются своими той же формы (штукатурка,
+    /// камень, дорогая отделка)
+    pub like: Vec<(String, String)>,
+    /// `double_inset = n`: на сколько стена крупной детали (`theme_double`) стоит ближе к её середине, чем край
+    pub double_inset: f32,
+    /// `hearth = a, ...`: камины: в игре это детали здания, а здесь — обстановка у стены верхнего этажа (труба выше потолка)
+    pub hearth: Vec<String>,
     /// дверь: ID, сдвиг от рамы (в системе рамы), поворот относительно рамы
     pub door: Option<(String, V3, usize)>,
     /// вторая створка двойной двери (`door2`, как `door`): двемерские двери из двух половин
     pub door2: Option<(String, V3, usize)>,
+    /// `exit = рама поворот | дверь x y z q`: выход наружу, если он не такой, как двери внутри (дверь-переход)
+    pub exit: Option<(String, usize, String, V3, usize)>,
     /// свободная сборка (детали не на сетке, стыкуются проёмами)
     pub free: bool,
     /// с каких деталей начинать свободную сборку (вход); пусто — с любой
@@ -338,6 +352,26 @@ pub struct KitDef {
     /// `to_wall = ID | до скольких | с какой доли высоты`: предмет придвигается к ближайшей стене, если она не дальше
     /// этого; третье число (0–0.9) — стены должна касаться часть выше этой доли (сидящий скелет — спиной, а не ступнёй)
     pub to_wall: Vec<(Vec<String>, f32, f32)>,
+    /// `cave = 1`: неровный пол. Мелочь и сундуки не свешиваются с края, грибы не входят друг в друга, у мокрых мест
+    /// обстановка не берётся, тупики и большие залы не остаются пустыми
+    pub cave: bool,
+    /// `deck = ID`: части настила (помосты, ступени, перила) — только целиком: нет одной части — нет ни настила,
+    /// ни того, что на нём
+    pub deck: Vec<String>,
+    /// `chambers = ID`: плитки камер (пещеры): камера снимается с ячеек игры целиком
+    pub chambers: Vec<String>,
+    /// `open = ID | радиус`: ставится только там, где вокруг свободно (кострище — не посреди хода)
+    pub open: Vec<(Vec<String>, f32)>,
+    /// `fill = ID` (повтор — чаще): чем обставляются пустые тупики и залы, если тема не выбрана
+    pub fill: Vec<String>,
+    /// `slopes = 1`: наклонные ходы и залы с выходами на разной высоте — обычные детали уровня (пещеры идут вниз)
+    pub slopes: bool,
+    /// `descend = 0..1`: как часто из возможных поворотов наклонной детали берётся тот, что ведёт вниз
+    pub descend: f32,
+    /// `mount = деталь: ID x y z q, …`: что всегда стоит на детали (дверь у выхода из пещеры)
+    pub mount: Vec<(String, Vec<(String, V3, usize)>)>,
+    /// `count = n`: сколько деталей предлагать для стиля (0 — общее число)
+    pub count: usize,
 }
 
 /// набор существ (`creatures = ключ | Имя | Name | образцы ID / запасные образцы | clan=приставка`): существа
@@ -367,22 +401,162 @@ impl CreatureSet {
     }
 }
 
+/// корпус дома одной моделью: первый этаж (или единственный), под ним прочие; детали, которые есть всегда (дверь, косяк,
+/// лестница), и те, что бывают (окна, перегородки). `turn` — нижний этаж одинаков со всех четырёх сторон, `loft` —
+/// в одной модели несколько этажей (башня), корпуса берутся только с локаций-образцов
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellDef { pub bodies: Vec<String>, pub fixed: Vec<String>, pub loose: Vec<String>, pub turn: bool, pub loft: bool }
+
 /// тема обстановки: ячейка подходит, если в ней есть объект с одним из слов `any` (или список пуст) и нет
 /// объектов со словами `none`
 #[derive(Clone, Debug, Default)]
-pub struct Theme { pub key: String, pub name_ru: String, pub name_en: String, pub any: Vec<String>, pub none: Vec<String> }
+pub struct Theme { pub key: String, pub name_ru: String, pub name_en: String, pub any: Vec<String>, pub none: Vec<String>,
+    /// `theme_cells`: точный список локаций темы (имя, имя с частью после запятой или образец с `*`). Если ни одной
+    /// такой локации в загруженных файлах нет, ячейки берутся по словам
+    pub cells: Vec<String>,
+    /// `theme_rare = ключ | n`: предметы, которых нигде в локациях темы не бывает хотя бы n в одной, не берутся
+    pub rare: usize,
+    /// `theme_swap = ключ | откуда > куда`: замена предметов (жилы чужой шахты → свои); пусто справа — убрать
+    pub swap: Vec<(String, String)>,
+    /// `theme_scatter`, `theme_fill`: своя россыпь и своё наполнение пустых мест вместо `scatter` и `fill` стиля
+    pub scatter: Option<Vec<(Vec<String>, f32)>>, pub fill: Vec<String>,
+    /// `theme_cluster = ключ | ID | масштаб | что у подножия | свет | на деталь`: гроздья кристаллов
+    pub clusters: Vec<Cluster>,
+    /// `theme_camp = ключ | ID | радиус`: место вокруг такой вещи (кровать мага, алтарь, колокола) снимается с пещер
+    /// игры целиком; строк может быть несколько — по одному месту каждого вида на пещеру
+    pub camps: Vec<(Vec<String>, f32)>,
+    /// `theme_halls = ключ | x`: во сколько раз чаще обычного берутся просторные залы
+    pub halls: f32,
+    /// `theme_chambers = ключ | доля`: камеры, снятые с игры целиком (`chambers` стиля), — их доля среди деталей
+    pub chambers: f32,
+    /// `theme_nest`: кладки (яйца кучкой под своим свечением)
+    pub nests: Vec<Nest>,
+    /// `theme_hang = ключ | ID | на деталь`: свисает со свода (лозы)
+    pub hang: Vec<(Vec<String>, f32)>,
+    /// `theme_vein`: рудные жилы в стенах
+    pub veins: Vec<Vein>,
+    /// `theme_rail`: рельсы с тележкой
+    pub rail: Option<Rail>,
+    /// `theme_house = ключ | комнат | сторона от-до`: тема — дом (inthouse.rs): комнаты вплотную, обстановка местами
+    pub house: Option<(usize, i32, i32)>,
+    /// там же дальше: `| сторона зала от-до | этажей` — у таверны и поместья первая комната просторнее прочих
+    pub parlor: Option<(i32, i32)>, pub floors: usize,
+    /// `theme_public = ключ | 1`: таверна — столы и полки в зале у стойки, в прочих комнатах спальни для гостей
+    pub public: bool,
+    /// `theme_shell = ключ | корпус [+ нижний этаж] | что стоит всегда | что бывает [| turn]`: дом в готовом корпусе
+    pub shells: Vec<ShellDef>,
+    /// `theme_loot = ключ | 1`: караулка — «Предметы» включены сразу, оружие со стоек остаётся на них
+    pub loot: bool,
+    /// `theme_block = ключ | комнаты` или `коридор`: дом из туннельных деталей: комната — несколько клеток, открытых
+    /// друг в друга, с перегородками; «коридор» — спальни по обе стороны прохода
+    pub block: bool, pub aisle: bool,
+    /// `theme_jail = ключ | ID x y z q`: тюрьма: камеры в клетку по обе стороны коридора и комната стражи у входа; дверь камер
+    pub jail: Option<(String, V3, usize)>,
+    /// `theme_bunks = ключ | 1`: гарнизон: кроватей столько, сколько в игре, а не по одной на комнату
+    pub bunks: bool,
+    /// `theme_must = ключ | a*, ...`: такая вещь есть всегда (алтарь часовни), в самой просторной комнате
+    pub must: Vec<String>,
+    /// `theme_pews = ключ | a, ...`: скамьи рядами перед такой вещью, лицом к ней
+    pub pews: Vec<String>,
+    /// `theme_refill = ключ | товар | a*, ...`: своих лавок с таким товаром нет: на полки чужих ложатся эти вещи из локаций товара
+    pub refill: Vec<(String, Vec<String>)>,
+    /// `theme_tall = ключ | a*, ...`: детали образцов с высоким потолком: обстановка на полу снимается и с них
+    pub tall: Vec<String>,
+    /// `theme_double = ключ | a*, ...`: детали образцов вдвое крупнее своих: обстановка на полу снимается и с них
+    pub double: Vec<String>,
+    /// `theme_water = ключ | 1`: затопленные локации (гроты): детали с водой годятся, ячейка заливается
+    pub water: bool,
+    /// `theme_meadow = ключ | ID, ... | на деталь`: растёт и лежит по всему полу (водоросли, ракушки, пузыри)
+    pub meadow: Vec<(Vec<String>, f32)>,
+    /// `theme_goods`: чем торгует лавка (список «Товар» в окне)
+    pub goods: Vec<Goods> }
+
+/// `theme_goods = ключ | товар | Имя | Name | локации`: локации этого товара. Локация вне `theme_cells` даёт только товар
+/// на полках; `локация@ID` — только вещи рядом с этим NPC
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Goods { pub key: String, pub name_ru: String, pub name_en: String, pub cells: Vec<(String, String)> }
+
+impl Goods {
+    pub fn name(&self, ru: bool) -> &str { if ru || self.name_en.is_empty() { &self.name_ru } else { &self.name_en } }
+}
+
+/// локация `cell` (строчными) по записи из списка: имя, имя с частью после запятой или образец с `*`
+fn cell_is(c: &str, cell: &str) -> bool {
+    if c.contains('*') { pat_match(c, cell) } else { cell.strip_prefix(c).is_some_and(|r| r.is_empty() || r.starts_with(',')) }
+}
+
+/// `theme_vein = ключ | ID | на деталь | свет`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vein { pub ids: Vec<String>, pub per: f32, pub light: String }
+
+/// `theme_rail = ключ | прямой, подъём, упор, тележка | доля пещер с рельсами`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rail { pub ids: Vec<String>, pub chance: f32 }
+
+/// `theme_nest = ключ | ID | сколько в кладке, от-до | свет | кладок на деталь | существо при самой дальней кладке`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Nest { pub ids: Vec<String>, pub count: (usize, usize), pub light: String, pub per: f32, pub keeper: String }
+
+/// гроздь: 1–3 крупных предмета, мелочь у подножия и свет
+#[derive(Clone, Debug, Default)]
+pub struct Cluster { pub ids: Vec<String>, pub sc: f32, pub foot: Vec<String>, pub light: String, pub per: f32 }
 
 impl Theme {
     pub fn name(&self, ru: bool) -> &str { if ru || self.name_en.is_empty() { &self.name_ru } else { &self.name_en } }
     /// подходит ли ячейка (текст записи строчными)
     pub fn fits(&self, low: &str) -> bool { (self.any.is_empty() || self.any.iter().any(|w| low.contains(w.as_str()))) && !self.none.iter().any(|w| low.contains(w.as_str())) }
+    /// локация из списка темы (имя строчными)
+    pub fn lists(&self, cell: &str) -> bool { self.cells.iter().any(|c| cell_is(c, cell)) }
+    /// чем торгуют в локации (имя строчными) и рядом с кем смотреть (пусто — везде)
+    pub fn goods_at(&self, cell: &str) -> Option<(usize, &str)> {
+        self.goods.iter().enumerate().find_map(|(i, g)| g.cells.iter().find(|c| cell_is(&c.0, cell)).map(|c| (i, c.1.as_str())))
+    }
+    /// ID после замены (None — предмет убирается)
+    pub fn swapped(&self, id: &str) -> Option<String> {
+        let Some((from, to)) = self.swap.iter().find(|(f, _)| pat_match(f, id)) else { return Some(id.to_string()) };
+        if to.is_empty() { return None; }
+        Some(match (from.strip_suffix('*'), to.strip_suffix('*')) { (Some(f), Some(t)) => format!("{t}{}", id.strip_prefix(f).unwrap_or("")), _ => to.clone() })
+    }
 }
 
 impl KitDef {
+    /// россыпь и наполнение пустых мест для темы (0 — любая)
+    pub fn scatter_of(&self, theme: usize) -> &[(Vec<String>, f32)] {
+        theme.checked_sub(1).and_then(|t| self.themes.get(t)).and_then(|t| t.scatter.as_deref()).unwrap_or(&self.scatter)
+    }
+    pub fn fill_of(&self, theme: usize) -> &[String] {
+        theme.checked_sub(1).and_then(|t| self.themes.get(t)).map(|t| t.fill.as_slice()).filter(|f| !f.is_empty()).unwrap_or(&self.fill)
+    }
+    pub fn camps_of(&self, theme: usize) -> &[(Vec<String>, f32)] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.camps.as_slice()) }
+    /// во сколько раз чаще берутся просторные залы в этой теме
+    pub fn nests_of(&self, theme: usize) -> &[Nest] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.nests.as_slice()) }
+    pub fn hang_of(&self, theme: usize) -> &[(Vec<String>, f32)] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.hang.as_slice()) }
+    pub fn veins_of(&self, theme: usize) -> &[Vein] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.veins.as_slice()) }
+    pub fn rail_of(&self, theme: usize) -> Option<&Rail> { theme.checked_sub(1).and_then(|t| self.themes.get(t)).and_then(|t| t.rail.as_ref()) }
+    pub fn chambers_of(&self, theme: usize) -> f32 { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(0.0, |t| t.chambers) }
+    pub fn meadow_of(&self, theme: usize) -> &[(Vec<String>, f32)] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.meadow.as_slice()) }
+    pub fn water_of(&self, theme: usize) -> bool { theme.checked_sub(1).and_then(|t| self.themes.get(t)).is_some_and(|t| t.water) }
+    pub fn house_of(&self, theme: usize) -> Option<(usize, i32, i32)> { theme.checked_sub(1).and_then(|t| self.themes.get(t)).and_then(|t| t.house) }
+    pub fn theme(&self, theme: usize) -> Option<&Theme> { theme.checked_sub(1).and_then(|t| self.themes.get(t)) }
+    pub fn halls_of(&self, theme: usize) -> f32 { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map(|t| t.halls).filter(|h| *h > 0.0).unwrap_or(1.0) }
+    pub fn clusters_of(&self, theme: usize) -> &[Cluster] { theme.checked_sub(1).and_then(|t| self.themes.get(t)).map_or(&[], |t| t.clusters.as_slice()) }
     pub fn name(&self, ru: bool) -> &str { if ru || self.name_en.is_empty() { &self.name_ru } else { &self.name_en } }
     pub fn wants(&self, lc: &str) -> bool {
         self.pieces.iter().any(|p| pat_match(p, lc)) && !self.skip.iter().any(|p| pat_match(p, lc))
     }
+    /// камень родственной пещеры в породе этой (in_lava_rock_03 → in_mold_rock_03): формы у них одни и те же
+    pub fn alike(&self, lc: &str) -> Option<String> { self.like.iter().find_map(|(a, b)| lc.strip_prefix(a.as_str()).map(|r| format!("{b}{r}"))) }
+    pub fn local_rock(&self, lc: &str) -> Option<String> {
+        if !self.cave { return None; }
+        let own = self.decor_share.first()?;
+        for p in &self.decor_share[1..] {
+            if let Some(rest) = lc.strip_prefix(p.as_str()).filter(|r| CAVE_ROCK.iter().any(|w| r.starts_with(w))) { return Some(format!("{own}{rest}")); }
+            let (ps, os) = (p.strip_suffix("cave").unwrap_or(p), own.strip_suffix("cave").unwrap_or(own));
+            if let Some(rest) = lc.strip_prefix(ps).filter(|r| r.starts_with("_rock") || r.starts_with("boulder")) { return Some(format!("{os}{rest}")); }
+        }
+        None
+    }
+
     /// ID детали этого набора, если чужая деталь из родственного набора имеет ту же геометрию (in_mudcave_17 → in_bonecave_17)
     pub fn share_id(&self, lc: &str) -> Option<String> {
         let own = self.decor_share.first()?;
@@ -423,6 +597,17 @@ pub fn kits_version(text: &str) -> Option<String> {
     None
 }
 
+/// вросшая порода пещер родственных наборов: сталактиты, столбы, рамы проходов
+const CAVE_ROCK: [&str; 3] = ["_stal", "_form", "_doorway"];
+
+/// порода пещеры: камни, валуны, сталактиты, столбы. Они вросли в стены, пол и друг в друга, и это в порядке вещей
+pub fn cave_rock(id: &str) -> bool {
+    id.starts_with("in_") && (id.contains("_rock_") || id.contains("boulder") || CAVE_ROCK.iter().any(|w| id.contains(&format!("cave{w}"))))
+}
+
+/// большой кристалл пещеры: растёт из пола, часто наклонно, и опоры под всем габаритом не имеет
+pub fn crystal(id: &str) -> bool { id.starts_with("act_crystal_0") || id.starts_with("in_t_crystal_0") }
+
 /// голый огонь (пламя, горящие поленья): бывает только в очаге, камине или кострище
 pub fn bare_fire(id: &str) -> bool {
     id.starts_with("light_fire") || id.starts_with("light_logpile") || id.starts_with("furn_log") || id.contains("firelogs") || id.contains("fire_logs")
@@ -434,11 +619,29 @@ pub fn fire_holder(id: &str) -> bool {
 }
 
 /// разбор файла наборов (ini: [ключ], затем «имя = значение»; `;` и `#` — комментарии)
+/// `ID x y z q` — дверь: сдвиг от рамы и поворот
+fn door_of(val: &str) -> Option<(String, V3, usize)> {
+    let w: Vec<&str> = val.split_whitespace().collect();
+    let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    Some((w.first()?.to_lowercase(), [n(1), n(2), n(3)], (n(4) as i64).rem_euclid(4) as usize))
+}
+
 pub fn parse_kits(text: &str) -> Vec<KitDef> {
     let mut out: Vec<KitDef> = vec![];
-    for raw in text.lines() {
-        let line = raw.split([';', '#']).next().unwrap_or("").trim();
-        if line.is_empty() { continue; }
+    // `[@имя]` — общие строки, `use = имя` — вставить их в стиль
+    let clean = |raw: &str| raw.split([';', '#']).next().unwrap_or("").trim().to_string();
+    let mut shared: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut body: Vec<String> = vec![];
+    let mut at: Option<String> = None;
+    for line in text.lines().map(clean).filter(|l| !l.is_empty()) {
+        if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) { at = k.trim().strip_prefix('@').map(|s| s.to_lowercase()); if at.is_some() { continue; } }
+        match &at { Some(k) => shared.entry(k.clone()).or_default().push(line), None => body.push(line) }
+    }
+    let lines = body.into_iter().flat_map(|l| match l.split_once('=') {
+        Some((k, v)) if k.trim().eq_ignore_ascii_case("use") => shared.get(&v.trim().to_lowercase()).cloned().unwrap_or_default(),
+        _ => vec![l],
+    });
+    for line in lines {
         if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             out.push(KitDef { key: k.trim().to_lowercase(), step: 256.0, ..Default::default() });
             continue;
@@ -453,6 +656,15 @@ pub fn parse_kits(text: &str) -> Vec<KitDef> {
                 let (ru, en) = val.split_once('|').unwrap_or((val, val));
                 kit.name_ru = ru.trim().to_string();
                 kit.name_en = en.trim().to_string();
+            }
+            "exit" => {
+                if let Some((a, b)) = val.split_once('|') {
+                    let (a, b): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+                    let n = |i: usize| b.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                    if let (Some(j), Some(d)) = (a.first(), b.first()) {
+                        kit.exit = Some((j.to_lowercase(), a.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) % 4, d.to_lowercase(), [n(1), n(2), n(3)], (n(4) as i64).rem_euclid(4) as usize));
+                    }
+                }
             }
             "mode" => kit.free = val.eq_ignore_ascii_case("free"),
             "start" => kit.start.extend(list()),
@@ -486,19 +698,106 @@ pub fn parse_kits(text: &str) -> Vec<KitDef> {
                 let l = |i: usize| -> Vec<String> { f.get(i).map(|s| s.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect()).unwrap_or_default() };
                 if f.len() >= 5 { if let Ok(step) = f[0].parse::<f32>() { kit.tiles = Some(TileSet { step, corner: l(1), side: l(2), door: l(3), center: l(4) }); } }
             }
-            "fixed" => {
+            "slopes" => kit.slopes = val == "1",
+            "descend" => { if let Ok(v) = val.parse::<f32>() { kit.descend = v.clamp(0.0, 1.0); } }
+            "count" => { if let Ok(v) = val.parse::<usize>() { kit.count = v.min(300); } }
+            "fixed" | "mount" => {
                 if let Some((a, b)) = val.split_once(':') {
                     let items = b.split(',').filter_map(|it| {
                         let w: Vec<&str> = it.split_whitespace().collect();
                         let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                         w.first().map(|id| (id.to_lowercase(), [n(1), n(2), n(3)], (n(4) as i64).rem_euclid(4) as usize))
                     }).collect::<Vec<_>>();
-                    if !items.is_empty() { kit.fixed.push((a.trim().to_lowercase(), items)); }
+                    let to = if key == "mount" { &mut kit.mount } else { &mut kit.fixed };
+                    if !items.is_empty() { to.push((a.trim().to_lowercase(), items)); }
                 }
             }
             "weight" => {
                 for item in val.split(',') {
                     if let Some((a, b)) = item.split_once(':') { if let Ok(x) = b.trim().parse::<f32>() { kit.weights.push((a.trim().to_lowercase(), x.clamp(0.01, 100.0))); } }
+                }
+            }
+            "cave" => kit.cave = val != "0",
+            "deck" => kit.deck.extend(list()),
+            "chambers" => kit.chambers.extend(list()),
+            "fill" => kit.fill.extend(list()),
+            "open" => {
+                if let Some((a, b)) = val.split_once('|') {
+                    if let Ok(r) = b.trim().parse::<f32>() { kit.open.push((a.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect(), r.clamp(32.0, 512.0))); }
+                }
+            }
+            "theme_cells" | "theme_rare" | "theme_swap" | "theme_scatter" | "theme_fill" | "theme_cluster" | "theme_camp" | "theme_halls" | "theme_chambers" | "theme_nest" | "theme_hang" | "theme_vein" | "theme_rail" | "theme_house" | "theme_water" | "theme_meadow" | "theme_goods" | "theme_public" | "theme_shell" | "theme_loot" | "theme_block" | "theme_jail" | "theme_bunks" | "theme_must" | "theme_pews" | "theme_refill" | "theme_tall" | "theme_double" => {
+                let Some((k, v)) = val.split_once('|') else { continue };
+                let k = k.trim().to_lowercase();
+                let Some(th) = kit.themes.iter_mut().find(|t| t.key == k) else { continue };
+                let words = |s: &str| s.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+                match key.as_str() {
+                    "theme_cells" => th.cells.extend(words(v)),
+                    "theme_meadow" => { let (a, b) = v.split_once('|').unwrap_or((v, "")); th.meadow.push((words(a), b.trim().parse::<f32>().unwrap_or(1.0).clamp(0.0, 200.0))); }
+                    "theme_goods" => {
+                        let f: Vec<&str> = v.splitn(4, '|').map(str::trim).collect();
+                        if f.len() == 4 {
+                            let cells = words(f[3]).into_iter().map(|c| c.split_once('@').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((c, String::new()))).collect();
+                            th.goods.push(Goods { key: f[0].to_lowercase(), name_ru: f[1].to_string(), name_en: f[2].to_string(), cells });
+                        }
+                    }
+                    "theme_double" => th.double.extend(words(v)),
+                    "theme_tall" => th.tall.extend(words(v)),
+                    "theme_block" => { th.block = true; th.aisle = v.trim() == "коридор"; }
+                    "theme_public" => th.public = v.trim() == "1",
+                    "theme_shell" => {
+                        let f: Vec<&str> = v.split('|').map(str::trim).collect();
+                        let bodies: Vec<String> = f[0].split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+                        let list = |i: usize| f.get(i).map(|s| words(s)).unwrap_or_default();
+                        if !bodies.is_empty() { th.shells.push(ShellDef { bodies, fixed: list(1), loose: list(2), turn: f.get(3) == Some(&"turn"), loft: f.get(3) == Some(&"loft") }); }
+                    }
+                    "theme_jail" => th.jail = door_of(v),
+                    "theme_bunks" => th.bunks = v.trim() == "1",
+                    "theme_refill" => { if let Some((g, ids)) = v.split_once('|') { th.refill.push((g.trim().to_lowercase(), words(ids))); } }
+                    "theme_pews" => th.pews.extend(words(v)),
+                    "theme_must" => th.must.extend(words(v)),
+                    "theme_loot" => th.loot = v.trim() == "1",
+                    "theme_water" => th.water = v.trim() == "1",
+                    "theme_rare" => th.rare = v.trim().parse().unwrap_or(0),
+                    "theme_swap" => th.swap.extend(words(v).iter().map(|w| { let (a, b) = w.split_once('>').unwrap_or((w, "")); (a.trim().to_string(), b.trim().to_string()) })),
+                    "theme_fill" => th.fill.extend(words(v)),
+                    "theme_cluster" => {
+                        let f: Vec<&str> = v.split('|').map(str::trim).collect();
+                        let num = |i: usize, d: f32| f.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(d);
+                        let c = Cluster { ids: words(f[0]), sc: num(1, 1.0).clamp(0.1, 4.0), foot: f.get(2).map(|s| words(s)).unwrap_or_default(), light: f.get(3).map(|s| s.to_lowercase()).unwrap_or_default(), per: num(4, 0.1).clamp(0.0, 2.0) };
+                        if !c.ids.is_empty() { th.clusters.push(c); }
+                    }
+                    "theme_camp" => { let (a, b) = v.split_once('|').unwrap_or((v, "")); th.camps.push((words(a), b.trim().parse::<f32>().unwrap_or(400.0).clamp(128.0, 1024.0))); }
+                    "theme_nest" => {
+                        let f: Vec<&str> = v.split('|').map(str::trim).collect();
+                        let (a, b) = f.get(1).and_then(|x| x.split_once('-')).unwrap_or(("5", "6"));
+                        let lo = a.trim().parse::<usize>().unwrap_or(5).clamp(1, 20);
+                        let low = |i: usize| f.get(i).map(|s| s.to_lowercase()).unwrap_or_default();
+                        let n = Nest { ids: words(f[0]), count: (lo, b.trim().parse::<usize>().unwrap_or(6).clamp(lo, 20)), light: low(2), per: f.get(3).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.2).clamp(0.0, 4.0), keeper: low(4) };
+                        if !n.ids.is_empty() { th.nests.push(n); }
+                    }
+                    "theme_hang" => { let (a, b) = v.split_once('|').unwrap_or((v, "")); th.hang.push((words(a), b.trim().parse::<f32>().unwrap_or(1.0).clamp(0.0, 10.0))); }
+                    "theme_vein" => {
+                        let f: Vec<&str> = v.split('|').map(str::trim).collect();
+                        let n = Vein { ids: words(f[0]), per: f.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.25).clamp(0.0, 4.0), light: f.get(2).map(|s| s.to_lowercase()).unwrap_or_default() };
+                        if !n.ids.is_empty() { th.veins.push(n); }
+                    }
+                    "theme_rail" => { let (a, b) = v.split_once('|').unwrap_or((v, "")); let ids = words(a); if ids.len() == 4 { th.rail = Some(Rail { ids, chance: b.trim().parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0) }); } }
+                    "theme_house" => {
+                        let f: Vec<&str> = v.split('|').map(str::trim).collect();
+                        let side = |s: &str| { let (lo, hi) = s.split_once('-').unwrap_or((s, s)); let lo = lo.trim().parse::<i32>().unwrap_or(2).clamp(2, 8); (lo, hi.trim().parse::<i32>().unwrap_or(3).clamp(lo, 8)) };
+                        let (lo, hi) = side(f.get(1).copied().unwrap_or("2-3"));
+                        th.house = Some((f[0].parse::<usize>().unwrap_or(2).clamp(1, 12), lo, hi));
+                        th.parlor = f.get(2).filter(|s| !s.is_empty()).map(|s| side(s));
+                        th.floors = f.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 5);
+                    }
+                    "theme_chambers" => th.chambers = v.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 10.0),
+                    "theme_halls" => th.halls = v.trim().parse::<f32>().unwrap_or(1.0).clamp(0.1, 10.0),
+                    _ => {
+                        // пустая россыпь — тоже своя: в шахтах грибы стиля не нужны
+                        let s = th.scatter.get_or_insert_with(Vec::new);
+                        if let Some((a, b)) = v.rsplit_once(':') { s.push((words(a), b.trim().parse::<f32>().unwrap_or(2.0).clamp(0.0, 20.0))); }
+                    }
                 }
             }
             "scatter" => {
@@ -558,17 +857,16 @@ pub fn parse_kits(text: &str) -> Vec<KitDef> {
                     kit.with.push((a.trim().to_lowercase(), b.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()));
                 }
             }
+            "partition" => kit.partition = val.trim().to_lowercase(),
+            "double_inset" => kit.double_inset = val.trim().parse().unwrap_or(0.0),
+            "hearth" => kit.hearth.extend(val.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty())),
+            "like" => kit.like.extend(val.split(',').filter_map(|w| w.split_once('>')).map(|(a, b)| (a.trim().to_lowercase(), b.trim().to_lowercase()))),
             "jamb" => {
                 let w: Vec<&str> = val.split_whitespace().collect();
                 if let Some(id) = w.first() { kit.jamb = Some((id.to_lowercase(), w.get(1).and_then(|q| q.parse().ok()).unwrap_or(0) % 4)); }
             }
             "door" | "door2" => {
-                let w: Vec<&str> = val.split_whitespace().collect();
-                if let Some(id) = w.first() {
-                    let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-                    let d = Some((id.to_lowercase(), [n(1), n(2), n(3)], (n(4) as i64).rem_euclid(4) as usize));
-                    if key == "door" { kit.door = d; } else { kit.door2 = d; }
-                }
+                if let Some(d) = door_of(&val) { if key == "door" { kit.door = Some(d); } else { kit.door2 = Some(d); } }
             }
             _ => {}
         }
@@ -614,6 +912,12 @@ pub struct Params {
     pub rooms: usize,
     pub room_min: i32,
     pub room_max: i32,
+    /// дом: сторона первой комнаты (зала таверны, гостиной поместья), если она своя
+    pub parlor: Option<(i32, i32)>,
+    /// дом из туннельных деталей; спальни вдоль прохода (`Theme::block`, `Theme::aisle`)
+    pub block: bool, pub aisle: bool,
+    /// тюрьма: дверь камер (`Theme::jail`)
+    pub jail: Option<(String, V3, usize)>,
     /// извилистость коридоров 0..1
     pub twist: f32,
     /// доля тупиков, которые остаются 0..1
@@ -636,11 +940,13 @@ pub struct Params {
 }
 
 impl Default for Params {
-    fn default() -> Params { Params { mode: Mode::Dungeon, w: 9, h: 9, rooms: 4, room_min: 2, room_max: 4, twist: 0.5, dead_ends: 0.1, loops: 0.05, seed: 1, levels: 1, level_rooms: vec![], level_count: vec![], count: 30, gates: vec![], exit: true } }
+    fn default() -> Params { Params { mode: Mode::Dungeon, w: 9, h: 9, rooms: 4, room_min: 2, room_max: 4, parlor: None, block: false, aisle: false, jail: None, twist: 0.5, dead_ends: 0.1, loops: 0.05, seed: 1, levels: 1, level_rooms: vec![], level_count: vec![], count: 30, gates: vec![], exit: true } }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LCell { pub used: bool, pub room: Option<u16>, pub link: [Req; 4], pub door: [bool; 4] }
+pub struct LCell { pub used: bool, pub room: Option<u16>, pub link: [Req; 4], pub door: [bool; 4],
+    /// на этой стороне перегородка: деталь открыта, а пройти нельзя
+    pub part: [bool; 4] }
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -989,11 +1295,25 @@ pub fn build(l: &Layout, tiles: &[Tile], pieces: &[Piece], kit: &KitDef, origin:
         out.push(Place::quarter(&p.id, c, t.q, PlaceKind::Piece));
         for w in &p.with { out.push(Place::quarter(w, c, t.q, PlaceKind::Piece)); }
     }
+    // перегородки: одна на сторону
+    if let Some(id) = Some(&kit.partition).filter(|s| !s.is_empty()) {
+        for (x, y) in l.used() { for d in (0..2).filter(|&d| l.at(x, y).part[d]) {
+            let c = cell_center(l, kit.step, origin, x, y);
+            out.push(Place::quarter(id, [c[0] + DIRS[d].0 as f32 * kit.step / 2.0, c[1] + DIRS[d].1 as f32 * kit.step / 2.0, c[2]], d, PlaceKind::Piece));
+        } }
+    }
     // двери комнат и выход
     let mut gates: Vec<(i32, i32, usize, bool)> = vec![];
     for (x, y) in l.used() { for d in 0..4 { if l.at(x, y).door[d] { gates.push((x, y, d, doors)); } } }
     if let Some((x, y, d)) = l.exit { if !gates.iter().any(|g| (g.0, g.1, g.2) == (x, y, d)) { gates.push((x, y, d, true)); } else if let Some(g) = gates.iter_mut().find(|g| (g.0, g.1, g.2) == (x, y, d)) { g.3 = true; } }
-    for (x, y, d, with_door) in gates { grid_gate(&mut out, l, kit, origin, x, y, d, with_door, None); }
+    for (x, y, d, with_door) in gates {
+        if let Some((j, jq, door, off, dq)) = kit.exit.as_ref().filter(|_| l.exit == Some((x, y, d))) {
+            let own = KitDef { step: kit.step, jamb: Some((j.clone(), *jq)), door: Some((door.clone(), *off, *dq)), ..Default::default() };
+            grid_gate(&mut out, l, &own, origin, x, y, d, true, None);
+            continue;
+        }
+        grid_gate(&mut out, l, kit, origin, x, y, d, with_door, None);
+    }
     out
 }
 
@@ -1022,12 +1342,18 @@ fn grid_gate(out: &mut Vec<Place>, l: &Layout, kit: &KitDef, origin: V3, x: i32,
 #[derive(Clone, Debug)]
 pub struct GStair { pub id: String, pub high: Socket, pub low: Socket }
 
+impl GStair {
+    /// подъём по сетке высот в 32: у проёмов бывают пороги, а детали игры стоят ровно
+    pub fn rise(&self) -> f32 { (((self.high.floor - self.low.floor) / 32.0).round() * 32.0).max(32.0) }
+}
+
 /// лестницы среди деталей стиля (по геометрии; в обычный подбор они не попадают)
 pub fn grid_stairs(kit: &KitDef, geoms: &[(String, Geom)]) -> Vec<GStair> {
     let h = kit.step / 2.0;
     let mut v: Vec<GStair> = geoms.iter().filter(|(id, _)| kit.wants(id)).filter_map(|(id, g)| {
         if g.max[0] - g.min[0] > kit.step + 48.0 || g.max[1] - g.min[1] > kit.step + 48.0 { return None; }
-        let so = sockets(g);
+        let mut so = sockets(g);
+        if so.len() < 2 { so = sockets_by(g, 0.0, true); }
         if so.len() != 2 || (so[0].side + 2) % 4 != so[1].side { return None; }
         for s in &so {
             let (plane, along) = if s.side % 2 == 0 { (s.pos[1], s.pos[0]) } else { (s.pos[0], s.pos[1]) };
@@ -1055,12 +1381,16 @@ pub struct GridPlan {
     pub levels: Vec<(Layout, Vec<Tile>)>,
     /// переход между уровнями k и k+1: проход с уровня k (клетка, сторона) и вход на уровень k+1
     pub links: Vec<((i32, i32, usize), (i32, i32, usize))>,
+    /// своя дверь комнат (решётка камеры)
+    pub door: Option<(String, V3, usize)>,
     /// лестница (номер в списке лестниц) или двери
     pub stair: Option<usize>,
     /// лестниц в пролёте
     pub flight: usize,
     /// высота каждого уровня относительно первого
     pub dz: Vec<f32>,
+    /// дом (inthouse.rs): этажи вверх, лестница — `flight` клеток подряд между комнатами соседних этажей
+    pub house: bool,
 }
 
 /// деталь-коридор с проходами ровно на сторонах `open` (поворот подбирается), подходящая к соседу `prev` на стороне `back`
@@ -1088,7 +1418,7 @@ pub fn generate_levels(p: &Params, pieces: &[Piece], stairs: &[GStair], kit: &Ki
     if n == 1 {
         let q = Params { gates: vec![], exit: exit || p.mode == Mode::Room, rooms: p.level_rooms.first().copied().unwrap_or(p.rooms), ..p.clone() };
         let (l, t) = generate(&q, pieces)?;
-        return Ok(GridPlan { levels: vec![(l, t)], links: vec![], stair: None, flight: 0, dz: vec![0.0] });
+        return Ok(GridPlan { door: p.jail.clone(), levels: vec![(l, t)], links: vec![], stair: None, flight: 0, dz: vec![0.0], house: false });
     }
     // лестница годится, если в стиле есть повороты и прямые коридоры для разворота
     let turns = pass_piece(pieces, [true, true, false, false], None).is_some() && pass_piece(pieces, [false, true, false, true], None).is_some();
@@ -1124,9 +1454,26 @@ pub fn generate_levels(p: &Params, pieces: &[Piece], stairs: &[GStair], kit: &Ki
         }
         if levels.len() < n { continue; }
         let dz = (0..n).map(|k| -(k as f32) * gap).collect();
-        return Ok(GridPlan { levels, links, stair, flight, dz });
+        return Ok(GridPlan { door: p.jail.clone(), levels, links, stair, flight, dz, house: false });
     }
     Err(last)
+}
+
+/// дом: раскладка этажей (inthouse.rs) и подбор деталей к ней
+pub fn generate_house(p: &Params, pieces: &[Piece], stairs: &[GStair], step: f32) -> Result<GridPlan, String> {
+    let pats = patterns(pieces);
+    let mut rng = Rng::new(p.seed ^ 0x40_05E5);
+    for _ in 0..60 {
+        let stair = if stairs.is_empty() { None } else { Some(rng.below(stairs.len())) };
+        // этаж — высота клетки: столько лестниц подряд, сколько нужно на неё
+        let flight = stair.map_or(0, |s| (step / stairs[s].rise()).ceil() as usize);
+        let Some((ls, links)) = super::inthouse::house_layout(p, &pats, flight, &mut rng) else { continue };
+        let Some(levels) = ls.into_iter().map(|l| tile(&if p.block { super::inthouse::tunnels(&l) } else { l.clone() }, pieces, &mut rng).map(|t| (l, t))).collect::<Option<Vec<_>>>() else { continue };
+        let rise = stair.map_or(0.0, |s| flight as f32 * stairs[s].rise());
+        let dz = (0..levels.len()).map(|k| k as f32 * rise).collect();
+        return Ok(GridPlan { door: p.jail.clone(), levels, links, stair, flight, dz, house: true });
+    }
+    Err("shape".into())
 }
 
 /// начало уровня k (центр его сетки): все уровни друг под другом
@@ -1136,6 +1483,8 @@ pub fn level_origin(plan: &GridPlan, _kit: &KitDef, origin: V3, k: usize) -> V3 
 
 /// объекты всех уровней: детали, двери, лестничные пролёты или двери-переходы между уровнями
 pub fn build_levels(plan: &GridPlan, pieces: &[Piece], stairs: &[GStair], kit: &KitDef, origin: V3, doors: bool) -> Vec<Place> {
+    let own = plan.door.as_ref().map(|d| KitDef { door: Some(d.clone()), ..kit.clone() });
+    let kit = own.as_ref().unwrap_or(kit);
     let mut out = vec![];
     let floor = grid_floor(pieces);
     let n = plan.levels.len();
@@ -1147,6 +1496,15 @@ pub fn build_levels(plan: &GridPlan, pieces: &[Piece], stairs: &[GStair], kit: &
         let o2 = level_origin(plan, kit, origin, k + 1);
         let sx = DIRS[side].0;
         let back = (side + 2) % 4;
+        if let Some(st) = plan.stair.and_then(|si| stairs.get(si)).filter(|_| plan.house) {
+            // нижний проём лестницы — к комнате этого этажа
+            let up = ((floor - st.low.floor) / 32.0).round() * 32.0;
+            for i in 0..plan.flight as i32 {
+                let c = cell_center(l, kit.step, o, x + sx * (i + 1), r + DIRS[side].1 * (i + 1));
+                out.push(Place::quarter(&st.id, [c[0], c[1], c[2] + up + i as f32 * st.rise()], (back + 4 - st.low.side) % 4, PlaceKind::Piece));
+            }
+            continue;
+        }
         match plan.stair {
             Some(si) => {
                 let st = &stairs[si];
@@ -1227,17 +1585,25 @@ pub fn cat_of(tag: &[u8; 4]) -> Option<Cat> {
 #[derive(Clone, Debug)]
 pub struct SeenRef { pub id: String, pub tag: [u8; 4], pub pos: V3, pub rot: V3, pub sc: f32,
     /// у записи есть скрипт (квестовые сундуки, ловушки): такие не берутся
-    pub script: bool }
+    pub script: bool,
+    /// куда ведёт дверь-переход: в этой же ячейке (точка, поворот), `Some(None)` — в другом месте
+    pub to: Option<Option<(V3, V3)>> }
 
 /// предмет снимка в системе детали
 #[derive(Clone, Debug)]
-pub struct DecorItem { pub id: String, pub cat: Cat, pub pos: V3, pub rot: V3, pub sc: f32 }
+pub struct DecorItem { pub id: String, pub cat: Cat, pub pos: V3, pub rot: V3, pub sc: f32,
+    /// номер ячейки, с которой снято
+    pub from: u32 }
 
 /// обстановка, снятая с настоящих интерьеров: для каждой детали — снимки того, что стояло в её клетке
 #[derive(Clone, Debug, Default)]
 pub struct Decor { pub by_piece: std::collections::HashMap<String, Vec<Vec<DecorItem>>>, pub cells: usize,
     /// `attach`: что висело на детали (косяке) в игре — по ID детали, в её системе (поворот снят)
-    pub attached: std::collections::HashMap<String, Vec<Vec<DecorItem>>> }
+    pub attached: std::collections::HashMap<String, Vec<Vec<DecorItem>>>,
+    /// `theme_camp`: места целиком, в системе главной вещи (она первая), — по списку на каждую строку ключа
+    pub camps: Vec<Vec<Vec<DecorItem>>>,
+    /// предметы, обычные для этих ячеек: есть хотя бы в четверти из них (и не меньше чем в двух)
+    pub typical: std::collections::HashSet<String> }
 
 impl Decor {
     pub fn snapshots(&self) -> usize { self.by_piece.values().map(|v| v.len()).sum() }
@@ -1245,7 +1611,9 @@ impl Decor {
 
 /// где у детали можно брать обстановку: габарит в плоскости, пол, середины проходов (их не загораживать)
 #[derive(Clone, Debug)]
-pub struct Shape { pub min: [f32; 2], pub max: [f32; 2], pub floor: f32, pub mouths: Vec<[f32; 2]> }
+pub struct Shape { pub min: [f32; 2], pub max: [f32; 2], pub floor: f32, pub mouths: Vec<[f32; 2]>,
+    /// пол самого высокого проёма (у наклонных ходов и многоярусных залов выше `floor`)
+    pub top: f32 }
 
 /// очертания сеточных деталей: клетка, проходы — середины сторон-проходов
 pub fn grid_shapes(kit: &KitDef, pieces: &[Piece]) -> std::collections::HashMap<String, Shape> {
@@ -1253,6 +1621,7 @@ pub fn grid_shapes(kit: &KitDef, pieces: &[Piece]) -> std::collections::HashMap<
     pieces.iter().map(|p| (p.id.clone(), Shape {
         min: [-h, -h], max: [h, h],
         floor: p.sig.iter().filter(|e| e.kind() != Req::Wall).map(|e| e.floor).min().unwrap_or(0) as f32,
+        top: p.sig.iter().filter(|e| e.kind() != Req::Wall).map(|e| e.floor).min().unwrap_or(0) as f32,
         mouths: (0..4).filter(|&e| p.sig[e].kind() == Req::Pass).map(|e| [DIRS[e].0 as f32 * h, DIRS[e].1 as f32 * h]).collect(),
     })).collect()
 }
@@ -1273,7 +1642,48 @@ pub fn world_box(g: &Geom, pos: V3, rot: V3, sc: f32) -> (V3, V3) {
 fn stem(id: &str) -> &str { id.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_') }
 
 /// ячейка затоплена (вода, кувшинки, водоросли): её обстановка в сухой зал не годится
-fn flooded(c: &[SeenRef]) -> bool { c.iter().any(|r| r.id.contains("water") || r.id.contains("lilypad") || r.id.contains("kelp")) }
+fn flooded(c: &[SeenRef]) -> bool { c.iter().any(|r| is_wet(&r.id)) }
+
+fn is_wet(id: &str) -> bool { id.contains("water") || id.contains("lilypad") || id.contains("kelp") }
+
+/// снимок взят не из локаций темы (своих для детали мало): в `DecorItem::from`
+const BORROWED: u32 = 1 << 31;
+
+/// тема на своих локациях: замены предметов и дополнение снимков. У детали, которой в локациях темы не было или почти
+/// не было, берутся её снимки из остальных ячеек стиля — но только предметы, которые в этой теме встречаются
+pub fn theme_decor(kit: &KitDef, th: &Theme, mut d: Decor, base: &Decor, known: &dyn Fn(&str) -> bool, size: &dyn Fn(&str) -> Option<(V3, V3)>) -> Decor {
+    let swap = |s: &[DecorItem]| -> Vec<DecorItem> { s.iter().filter_map(|i| { let id = th.swapped(&i.id)?; (id == i.id || known(&id)).then(|| DecorItem { id, ..i.clone() }) }).collect() };
+    for v in d.by_piece.values_mut() { for s in v.iter_mut() { *s = swap(s); } v.retain(|s| !s.is_empty()); }
+    d.by_piece.retain(|_, v| !v.is_empty());
+    if !kit.cave || d.by_piece.is_empty() { return d; }
+    // в чужих снимках — только то, что для темы обычно (грибы из одной яичной шахты не делают их частыми во всех)
+    let ids: std::collections::HashSet<String> = d.by_piece.values().flatten().flatten().map(|i| i.id.clone()).filter(|i| d.typical.contains(i)).collect();
+    let deck = |id: &str| kit.deck.iter().any(|p| pat_match(p, id));
+    // ящики и бочки чужих снимков заменяются ёмкостями темы похожего размера: место обжито, но не по-бандитски
+    let boxes: Vec<(&String, V3, V3)> = th.fill.iter().filter(|i| ["crate_", "barrel_", "urn_", "com_", "chest_"].iter().any(|p| i.starts_with(p)) && known(i)).filter_map(|i| size(i).map(|(a, b)| (i, a, b))).collect();
+    let stand_in = |i: &DecorItem| -> Option<DecorItem> {
+        if i.cat != Cat::Container || i.id.starts_with("flora_") || i.id.starts_with("rock_") || i.id.contains("corpse") { return None; }
+        let (a, b) = size(&i.id)?;
+        let near: Vec<&(&String, V3, V3)> = boxes.iter().filter(|(_, c, e)| (0..3).all(|k| (0.6..1.5).contains(&((e[k] - c[k]) / (b[k] - a[k]).max(1.0))))).collect();
+        let (id, c, _) = near.get((i.pos[0].abs() + i.pos[1].abs()) as usize % near.len().max(1))?;
+        Some(DecorItem { id: id.to_string(), pos: [i.pos[0], i.pos[1], i.pos[2] + (a[2] - c[2]) * i.sc], ..i.clone() })
+    };
+    for (pid, snaps) in &base.by_piece {
+        let own = d.by_piece.get(pid).map_or(0, |v| v.len());
+        if own >= 3 { continue; }
+        let mut add: Vec<Vec<DecorItem>> = snaps.iter().filter_map(|s| {
+            // настил — только целиком
+            let whole = s.iter().filter(|i| deck(&i.id)).all(|i| ids.contains(&i.id));
+            let v: Vec<DecorItem> = s.iter().filter_map(|i| if ids.contains(&i.id) { (whole || !deck(&i.id)).then(|| i.clone()) } else { stand_in(i) }).map(|i| DecorItem { from: i.from | BORROWED, ..i }).collect();
+            (!v.is_empty()).then_some(v)
+        }).collect();
+        // сначала те, где уцелело больше
+        add.sort_by_key(|v| std::cmp::Reverse((v.iter().filter(|i| !matches!(i.cat, Cat::Light | Cat::Creature) && !cave_rock(&i.id) && !i.id.starts_with("flora_") && !i.id.starts_with("sound_")).count(), v.len())));
+        add.truncate(6);
+        if !add.is_empty() { d.by_piece.entry(pid.clone()).or_default().extend(add); }
+    }
+    d
+}
 
 /// снять обстановку: в каждой ячейке детали набора (на сетке, повёрнутые на четверти) дают систему координат,
 /// предметы в их клетке переводятся в неё. Берутся только частые предметы (не уникальные), без дверей,
@@ -1281,33 +1691,65 @@ fn flooded(c: &[SeenRef]) -> bool { c.iter().any(|r| r.id.contains("water") || r
 /// или помост не попали в снимок (редкие, за краем клетки, у прохода), снятое с них тоже не берётся; части
 /// многочастной мебели (барная стойка) — только все вместе. `sel` — какие ячейки брать (тема), `models` —
 /// геометрия моделей по ID (без неё правило опоры для предмета не действует)
-pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shape>, cells: &[Vec<SeenRef>], sel: &[bool], models: &std::collections::HashMap<String, Geom>) -> Decor {
+pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shape>, cells: &[Vec<SeenRef>], sel: &[bool], models: &std::collections::HashMap<String, Geom>, theme: Option<&Theme>) -> Decor {
     use std::collections::HashMap;
     let mut freq: HashMap<&str, usize> = HashMap::new();
     for c in cells { for r in c { *freq.entry(r.id.as_str()).or_default() += 1; } }
+    // редкое в локациях темы: нигде не набирается `rare` штук в одной локации
+    let rare = theme.map_or(0, |t| t.rare);
+    let mut most: HashMap<&str, usize> = HashMap::new();
+    // во скольких локациях темы предмет есть: в большом списке взятое из одной-единственной локации теме не свойственно
+    let mut wide: HashMap<&str, usize> = HashMap::new();
+    let mut themed = 0;
+    if theme.is_some() && kit.cave {
+        for c in cells.iter().enumerate().filter(|(i, _)| sel.get(*i).copied().unwrap_or(true)).map(|x| x.1) {
+            let mut n: HashMap<&str, usize> = HashMap::new();
+            for r in c { *n.entry(r.id.as_str()).or_default() += 1; }
+            themed += 1;
+            for (k, v) in n { *wide.entry(k).or_default() += 1; let m = most.entry(k).or_default(); *m = v.max(*m); }
+        }
+    }
+    let drowned = theme.is_some_and(|t| t.water);
+    let deck = |id: &str| kit.deck.iter().any(|p| pat_match(p, id));
+    let slim = KitDef { cave: kit.cave, free: kit.free, deck: kit.deck.clone(), ..Default::default() };
     let jamb_door: Vec<&str> = kit.jamb.iter().map(|j| j.0.as_str()).chain(kit.door.iter().map(|d| d.0.as_str())).chain(kit.plug.iter().map(|p| p.0.as_str())).collect();
     let keep = |id: &str| kit.decor_keep.iter().any(|p| pat_match(p, id));
     // архитектура: не обстановка и не помеха
     let arch = |r: &SeenRef| -> bool {
-        if kit.wants(&r.id) || kit.share_id(&r.id).is_some() || jamb_door.contains(&r.id.as_str()) || r.tag == *b"DOOR" { return true; }
+        // каменная рама дощатой двери: деталь по имени, но проёмов у неё нет, ставится вместе с дверью
+        if kit.cave && r.id.contains("cave_doorway") && keep(&r.id) { return false; }
+        if kit.wants(&r.id) || kit.share_id(&r.id).is_some() || jamb_door.contains(&r.id.as_str()) || r.tag == *b"DOOR" && !(kit.cave && keep(&r.id)) { return true; }
         r.tag == *b"STAT" && !keep(&r.id) && (r.id.starts_with("in_") || r.id.starts_with("ex_") || r.id.starts_with("t_") && r.id.contains("_in"))
     };
     let skip = |r: &SeenRef| -> Option<Cat> {
-        let cat = cat_of(&r.tag)?;
+        // дощатая дверь в раме посреди хода
+        let cat = if kit.cave && r.tag == *b"DOOR" && keep(&r.id) { Cat::Clutter } else { cat_of(&r.tag)? };
         // со скриптом — обычно квестовые (сундук, ловушка), они единичны; частые контейнеры со скриптом (урны с прахом
         // во всех гробницах) и звуки — обычная обстановка
         let common_script = freq.get(r.id.as_str()).copied().unwrap_or(0) >= 20 && (cat == Cat::Container || r.id.starts_with("sound_"));
+        // спальники в игре — активаторы со скриптом сна
+        // и то, что тема сама ставит в пустые места (кристаллы у магов)
+        let own = theme.is_some_and(|t| kit.cave && (t.fill.contains(&r.id) || t.clusters.iter().any(|c| c.ids.contains(&r.id))));
+        // и то, что стоит во многих локациях темы (колокола Шестого дома звенят скриптом)
+        let own = own || themed >= 2 && theme.is_some_and(|t| !t.camps.is_empty()) && r.tag == *b"ACTI" && { let n = wide.get(r.id.as_str()).copied().unwrap_or(0); n >= 2 && n * 4 >= themed };
+        let common_script = common_script || own || kit.cave && (r.id.contains("bedroll") || r.id.starts_with("active_de_") && r.id.contains("_bed"));
         if r.script && !common_script || r.id.starts_with("gold_") || r.id.starts_with("key_") || r.id.contains("lilypad") || r.id.contains("kelp") { return None; }
-        if kit.decor_skip.iter().any(|p| pat_match(p, &r.id)) { return None; }
+        if kit.decor_skip.iter().any(|p| pat_match(p, &r.id)) && !(drowned && r.id.starts_with("active_bubbles")) { return None; }
+        if themed >= 8 && cat != Cat::Light && wide.get(r.id.as_str()).copied().unwrap_or(0) < 2 { return None; }
+        if rare > 0 && most.get(r.id.as_str()).copied().unwrap_or(0) < rare { return None; }
         // в городских стилях свет только от видимых светильников
         if cat == Cat::Light && kit.visible_lights && models.get(&r.id).is_none_or(|g| g.is_empty()) { return None; }
         // свет не бывает уникальным: его берём и редкий (в редких стилях частых светильников нет)
-        if cat != Cat::Light && !keep(&r.id) && freq.get(r.id.as_str()).copied().unwrap_or(0) < 5 || r.id.contains("marker") || arch(r) { return None; }
+        if cat != Cat::Light && !own && !keep(&r.id) && freq.get(r.id.as_str()).copied().unwrap_or(0) < 5 && wide.get(r.id.as_str()).copied().unwrap_or(0) < 2 || r.id.contains("marker") || arch(r) { return None; }
         Some(cat)
     };
-    let mut out = Decor::default();
+    // в коротком списке локаций камни, балки, растения и факелы свойственны теме, если есть хоть в одной
+    let plain = |id: &str| cave_rock(id) || id.starts_with("flora_") || id.starts_with("in_cavern_beam") || id.starts_with("in_cave_plant") || id.contains("tikitorch");
+    let mut out = Decor { typical: wide.iter().filter(|(id, n)| **n * 4 >= themed && (**n >= 2 || themed < 3 || themed < 8 && plain(id))).map(|(k, _)| k.to_string()).collect(), ..Default::default() };
     for (ci, c) in cells.iter().enumerate() {
-        if !sel.get(ci).copied().unwrap_or(true) || flooded(c) { continue; }
+        // в пещерах вода обычно только в части локации: не берутся лишь детали с водой, а не вся локация
+        if !sel.get(ci).copied().unwrap_or(true) || !kit.cave && flooded(c) { continue; }
+        let wet: Vec<V3> = if kit.cave && !drowned { c.iter().filter(|r| is_wet(&r.id)).map(|r| r.pos).collect() } else { vec![] };
         // габариты и связи «стоит на» / «часть того же предмета» между неархитектурными объектами
         let boxes: Vec<Option<(V3, V3)>> = c.iter().map(|r| if arch(r) { None } else { models.get(&r.id).map(|g| world_box(g, r.pos, r.rot, r.sc)) }).collect();
         let mut edges: Vec<Vec<usize>> = vec![vec![]; c.len()];
@@ -1323,6 +1765,10 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
                 // части одного предмета: одна основа ID, вплотную, на одной высоте
                 let part = stem(&c[i].id) == stem(&c[j].id) && ah[2] - al[2] >= 16.0 && bh[2] - bl[2] >= 16.0
                     && (0..3).all(|k| al[k] <= bh[k] + 4.0 && bl[k] <= ah[k] + 4.0) && (al[2] - bl[2]).abs() < 8.0;
+                // части настила держатся друг за друга, какими бы разными они ни были
+                let part = part || deck(&c[i].id) && deck(&c[j].id) && (0..3).all(|k| al[k] <= bh[k] + 4.0 && bl[k] <= ah[k] + 4.0);
+                // дверь — только со своей рамой
+                let part = part || c[j].tag == *b"DOOR" && c[i].id.contains("cave_doorway") && (0..3).all(|k| al[k] <= bh[k] && bl[k] <= ah[k]);
                 if on || part { edges[i].push(j); }
             }
         }
@@ -1334,6 +1780,7 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
             if (qf - qf.round()).abs() > 0.02 || p.rot[0].abs() > 0.02 || p.rot[1].abs() > 0.02 { continue; }
             let q = (qf.round() as i32).rem_euclid(4) as usize;
             let floor = shape.floor;
+            if wet.iter().any(|w| { let l = rot_cw([w[0] - p.pos[0], w[1] - p.pos[1], 0.0], (4 - q) % 4); l[0] > shape.min[0] && l[0] < shape.max[0] && l[1] > shape.min[1] && l[1] < shape.max[1] && (w[2] - p.pos[2] - floor).abs() < 512.0 }) { continue; }
             // что берётся и что «отравлено» (не берётся, а значит не берётся и всё, что на нём)
             let mut take: Vec<Option<(Cat, V3)>> = vec![None; c.len()];
             let mut dead = vec![false; c.len()];
@@ -1341,22 +1788,29 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
                 if arch(r) { continue; }
                 let d = [r.pos[0] - p.pos[0], r.pos[1] - p.pos[1], r.pos[2] - p.pos[2]];
                 let l = rot_cw(d, (4 - q) % 4);
-                let inside = l[0] > shape.min[0] && l[0] < shape.max[0] && l[1] > shape.min[1] && l[1] < shape.max[1] && l[2] >= floor - 32.0 && l[2] <= floor + 384.0;
+                let rock = kit.cave && cave_rock(&r.id);
+                let inside = l[0] > shape.min[0] && l[0] < shape.max[0] && l[1] > shape.min[1] && l[1] < shape.max[1] && l[2] >= floor - if rock { 192.0 } else { 32.0 } && l[2] <= (if kit.cave { shape.top } else { floor }) + if rock { 1536.0 } else { 384.0 };
                 let cat = skip(r);
                 // проход не загораживать: у середины проёма-прохода ничего, кроме света
-                let mouth = cat.is_some_and(|c| c != Cat::Light) && shape.mouths.iter().any(|m| (l[0] - m[0]).hypot(l[1] - m[1]) < 96.0);
+                let wide = kit.open.iter().find(|(ids, _)| ids.iter().any(|p| pat_match(p, &r.id))).map(|o| o.1 + 32.0);
+                // камень у края проёма проходу не мешает; камень поперёк проёма его закрывает
+                let gate = kit.cave && (r.id.contains("cave_doorway") || r.tag == *b"DOOR");
+                let mouth = if gate { false } else if rock { boxes[k].is_none_or(|(a, b)| shape.mouths.iter().any(|m| { let w = rot_cw([m[0], m[1], 0.0], q); (0..2).all(|x| a[x] - 40.0 < p.pos[x] + w[x] && b[x] + 40.0 > p.pos[x] + w[x]) && a[2] < p.pos[2] + shape.top + 128.0 && b[2] > p.pos[2] + floor + 24.0 })) } else { cat.is_some_and(|c| c != Cat::Light || wide.is_some()) && shape.mouths.iter().any(|m| (l[0] - m[0]).hypot(l[1] - m[1]) < wide.unwrap_or(96.0)) };
                 match cat { Some(cat) if inside && !mouth => take[k] = Some((cat, l)), _ => dead[k] = boxes[k].is_some() }
             }
             let mut stack: Vec<usize> = (0..c.len()).filter(|&k| dead[k]).collect();
             while let Some(k) = stack.pop() {
-                for &j in &edges[k] { if !dead[j] { dead[j] = true; stack.push(j); } }
+                for &j in &edges[k] { if !dead[j] && !(kit.cave && cave_rock(&c[j].id)) { dead[j] = true; stack.push(j); } }
                 // части одного предмета связаны в обе стороны
-                for j in 0..c.len() { if !dead[j] && edges[j].contains(&k) && stem(&c[j].id) == stem(&c[k].id) { dead[j] = true; stack.push(j); } }
+                for j in 0..c.len() { if !dead[j] && edges[j].contains(&k) && (stem(&c[j].id) == stem(&c[k].id) || deck(&c[j].id) && deck(&c[k].id)) { dead[j] = true; stack.push(j); } }
             }
             let mut snap: Vec<DecorItem> = (0..c.len()).filter(|&k| !dead[k]).filter_map(|k| take[k].map(|(cat, l)| {
                 let r = &c[k];
-                DecorItem { id: r.id.clone(), cat, pos: l, rot: turn_rot(r.rot, -quarter_rad(q)), sc: r.sc }
+                DecorItem { id: r.id.clone(), cat, pos: l, rot: turn_rot(r.rot, -quarter_rad(q)), sc: r.sc, from: ci as u32 }
             })).collect();
+            if std::env::var_os("MFRCS_SNAP_DBG").is_some() {
+                for (k, r) in c.iter().enumerate() { if let Some(t) = &take[k] { eprintln!("СНЯТ {} {} {:?}", if dead[k] { "связь" } else { "взят" }, r.id, t.0); } else if boxes[k].is_some() && !arch(r) && skip(r).is_none() { eprintln!("СНЯТ отбор {} {pid}", r.id); } }
+            }
             // огонь без очага в снимке (очаг был частью здания) остался бы висеть в комнате
             if !snap.iter().any(|i| fire_holder(&i.id)) { snap.retain(|i| !bare_fire(&i.id)); }
             // снимок проверяется на самой детали: что держалось только на чужом (соседняя деталь, помост не из
@@ -1370,7 +1824,10 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
                 let piece = pg.clone();
                 let geom = |id: &str| -> Option<Geom> { if id == p.id { return Some(piece.clone()) } models.get(id.split_once('|').map_or(id, |s| s.1)).cloned() };
                 let hold = |id: &str| { let id = id.split_once('|').map_or(id, |s| s.1); super::intsettle::hold_of(id, tags.get(id).unwrap_or(b"MISC"), models.get(id)) };
-                super::intsettle::settle(&mut pl, &geom, &hold);
+                let st = super::intsettle::settle_kit(&mut pl, &geom, &hold, Some(&slim));
+                if std::env::var_os("MFRCS_SNAP_DBG").is_some() {
+                    for (w, l) in [("висит", &st.floating), ("врезан", &st.overlap), ("снаружи", &st.outside), ("стена", &st.in_wall), ("ковёр", &st.rugs)] { for i in l { eprintln!("СНЯТ {w} {}", i.split_once('|').map_or(i.as_str(), |s| s.1)); } }
+                }
                 let kept: Vec<(usize, V3)> = pl.iter().filter_map(|x| x.id.split_once('|').map(|s| (s.0.parse().unwrap_or(usize::MAX), x.pos))).collect();
                 snap = kept.into_iter().filter_map(|(k, pos)| snap.get(k).map(|i| DecorItem { pos, ..i.clone() })).collect();
             }
@@ -1383,6 +1840,31 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
         let mut seen = std::collections::HashSet::new();
         v.retain(|s| seen.insert(s.iter().map(|i| format!("{}{:.0}{:.0}{:.0}", i.id, i.pos[0], i.pos[1], i.pos[2])).collect::<String>()));
     }
+    let mains: Vec<&String> = theme.iter().flat_map(|t| &t.camps).flat_map(|c| &c.0).collect();
+    for (anchor, radius) in theme.filter(|_| kit.cave).map_or(&[][..], |t| t.camps.as_slice()) {
+        let mut found: Vec<Vec<DecorItem>> = vec![];
+        for (ci, c) in cells.iter().enumerate().filter(|(i, _)| sel.get(*i).copied().unwrap_or(true)) {
+            for a in c.iter().filter(|r| anchor.iter().any(|p| pat_match(p, &r.id))) {
+                let near = |r: &SeenRef| (r.pos[0] - a.pos[0]).hypot(r.pos[1] - a.pos[1]) < *radius && (-90.0..300.0).contains(&(r.pos[2] - a.pos[2]));
+                let mut camp: Vec<DecorItem> = c.iter().filter(|r| near(r) && !arch(r) && r.tag != *b"DOOR").filter_map(|r| {
+                    let cat = skip(r).filter(|c| *c != Cat::Creature)?;
+                    if cave_rock(&r.id) || crystal(&r.id) || r.id.starts_with("flora_") || r.id.starts_with("rock_") || r.id.starts_with("sound_") { return None; }
+                    // колокол без рамы, оставшейся за краем круга, не нужен: он принадлежит ближайшей главной вещи
+                    if r.script && r.tag == *b"ACTI" {
+                        let far = |m: &SeenRef| (0..3).map(|k| (m.pos[k] - r.pos[k]).powi(2)).sum::<f32>();
+                        if c.iter().filter(|m| mains.iter().any(|p| pat_match(p, &m.id))).min_by(|x, y| far(x).total_cmp(&far(y))).is_some_and(|m| !near(m)) { return None; }
+                    }
+                    Some(DecorItem { id: r.id.clone(), cat, pos: [r.pos[0] - a.pos[0], r.pos[1] - a.pos[1], r.pos[2] - a.pos[2]], rot: r.rot, sc: r.sc, from: ci as u32 })
+                }).collect();
+                // главная вещь — первой
+                camp.sort_by(|x, y| x.pos.iter().map(|v| v.abs()).sum::<f32>().total_cmp(&y.pos.iter().map(|v| v.abs()).sum::<f32>()));
+                if camp.len() >= 5 && camp[0].pos == [0.0; 3] { found.push(camp); }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|s| seen.insert(s.iter().map(|i| format!("{}{:.0}{:.0}{:.0}", i.id, i.pos[0], i.pos[1], i.pos[2])).collect::<String>()));
+        out.camps.push(found);
+    }
     // что висит на косяках: в системе косяка, по каждому косяку игры отдельно
     for (hosts, items, _) in &kit.attach {
         for (ci, c) in cells.iter().enumerate() {
@@ -1393,7 +1875,7 @@ pub fn learn_decor(kit: &KitDef, shapes: &std::collections::HashMap<String, Shap
                     let d = [r.pos[0] - h.pos[0], r.pos[1] - h.pos[1], r.pos[2] - h.pos[2]];
                     if d[0].hypot(d[1]) > 192.0 || d[2].abs() > 256.0 { continue; }
                     let Some(cat) = cat_of(&r.tag) else { continue };
-                    snap.push(DecorItem { id: r.id.clone(), cat, pos: rot_z(d, h.rot[2]), rot: turn_rot(r.rot, -h.rot[2]), sc: r.sc });
+                    snap.push(DecorItem { id: r.id.clone(), cat, pos: rot_z(d, h.rot[2]), rot: turn_rot(r.rot, -h.rot[2]), sc: r.sc, from: ci as u32 });
                 }
                 if !snap.is_empty() { out.attached.entry(h.id.clone()).or_default().push(snap); }
             }
@@ -1422,12 +1904,14 @@ pub fn attach_decor(places: &[Place], decor: &Decor, o: &DecorOpts, seed: u64, k
 #[derive(Clone, Copy, Debug)]
 pub struct DecorOpts { pub lights: bool, pub containers: bool, pub creatures: bool, pub clutter: bool, pub loot: bool, pub density: f32,
     /// сколько снимков на деталь (густота стиля)
-    pub mult: usize }
+    pub mult: usize,
+    /// лавка: какой товар (номер в `Theme::goods`)
+    pub goods: usize }
 
-impl Default for DecorOpts { fn default() -> DecorOpts { DecorOpts { lights: true, containers: true, creatures: false, clutter: true, loot: false, density: 0.5, mult: 1 } } }
+impl Default for DecorOpts { fn default() -> DecorOpts { DecorOpts { lights: true, containers: true, creatures: false, clutter: true, loot: false, density: 0.5, mult: 1, goods: 0 } } }
 
 impl DecorOpts {
-    fn allows(&self, c: Cat) -> bool { match c { Cat::Light => self.lights, Cat::Container => self.containers, Cat::Creature => self.creatures, Cat::Clutter => self.clutter, Cat::Loot => self.loot } }
+    pub fn allows(&self, c: Cat) -> bool { match c { Cat::Light => self.lights, Cat::Container => self.containers, Cat::Creature => self.creatures, Cat::Clutter => self.clutter, Cat::Loot => self.loot } }
 }
 
 /// обстановка по деталям: в клетку ставится один из снимков той же детали, повёрнутый вместе с ней
@@ -1511,8 +1995,18 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
         room_spare = keys.iter().flat_map(|k| decor.by_piece[*k].iter()).filter(|s| real(s)).collect();
     }
     let no_pool: Vec<Vec<DecorItem>> = vec![];
+    // пещера обставлена как одно место: снимки берутся с двух-трёх пещер игры, с остальных — только если у этих
+    // для детали ничего нет
+    let homes: Vec<u32> = if kit.cave {
+        let mut n: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for (id, _, _) in spots { for s in decor.by_piece.get(id).into_iter().flatten() { if real(s) { *n.entry(s[0].from).or_default() += 1; } } }
+        let mut v: Vec<(f32, u32)> = n.into_iter().map(|(k, w)| (rng.unit().powf(if k & BORROWED != 0 { 4.0 } else { 1.0 } / w as f32), k)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.into_iter().take(3).map(|x| x.1).collect()
+    } else { vec![] };
     let real_ids: std::collections::HashSet<&str> = decor.by_piece.values().flatten().flatten()
         .filter(|i| !matches!(i.cat, Cat::Light | Cat::Creature) && !i.id.starts_with("sound_")).map(|i| i.id.as_str()).collect();
+    let mut used: std::collections::HashSet<(&str, usize)> = std::collections::HashSet::new();
     for (si, (id, c, q)) in spots.iter().enumerate() {
         // комната не бывает пустой (просьба Эла): даже без своих снимков она обставляется снимками других комнат
         let room = id.contains("room");
@@ -1528,9 +2022,9 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
         let sounds = &mut sound_at;
         // у каждого снимка своя группа: разные снимки одной детали не врезаются друг в друга
         let grp = (si * 4 + k) as u32 + 1;
-        let put = |items: &[DecorItem], only_light: bool, out: &mut Vec<Place>, lit_at: &mut Vec<(u32, V3)>, sounds: &mut Vec<V3>, spaced: &mut Vec<Vec<V3>>| {
+        let put = |items: &[DecorItem], pick: fn(&DecorItem) -> bool, out: &mut Vec<Place>, lit_at: &mut Vec<(u32, V3)>, sounds: &mut Vec<V3>, spaced: &mut Vec<Vec<V3>>| {
             for i in items {
-                if !o.allows(i.cat) || only_light && i.cat != Cat::Light { continue; }
+                if !o.allows(i.cat) || !pick(i) { continue; }
                 if let Some(ok) = bare { if !(i.cat == Cat::Creature || i.id.starts_with("sound_") || ok.iter().any(|p| pat_match(p, &i.id))) { continue; } }
                 let w = rot_cw(i.pos, *q);
                 let at = [c[0] + w[0], c[1] + w[1], c[2] + w[2]];
@@ -1552,15 +2046,38 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
             }
         };
         let mut lit = k > 0 || bare.is_some();
+        if kit.cave {
+            // одна деталь — один снимок целиком: так в игре. Порода есть всегда, прочее — по густоте
+            if k > 0 || pool.is_empty() { continue; }
+            // один и тот же лагерь дважды в пещере не встречается, пока есть другие снимки
+            let fresh = |s: &&Vec<DecorItem>| !used.contains(&(id.as_str(), s.as_ptr() as usize));
+            let mut own: Vec<&Vec<DecorItem>> = pool.iter().filter(|s| homes.contains(&s[0].from)).filter(fresh).collect();
+            if own.is_empty() { own = pool.iter().filter(|s| s[0].from & BORROWED == 0).filter(fresh).collect(); }
+            if own.is_empty() { own = pool.iter().filter(fresh).collect(); }
+            let mut draw = || if own.is_empty() { &pool[rng.below(pool.len())] } else { own[rng.below(own.len())] };
+            // из трёх снимков — самый обжитой: часть вещей проверка всё равно уберёт
+            let lived = |s: &Vec<DecorItem>| s.iter().filter(|i| o.allows(i.cat) && !matches!(i.cat, Cat::Light | Cat::Creature) && !cave_rock(&i.id) && !i.id.starts_with("flora_") && !i.id.starts_with("sound_")).count() * 100 + s.len();
+            let mut s = draw();
+            for _ in 0..2 { let b = draw(); if lived(b) > lived(s) { s = b; } }
+            let all: fn(&DecorItem) -> bool = |_| true;
+            used.insert((id.as_str(), s.as_ptr() as usize));
+            put(s, if rng.chance(0.4 + o.density) { all } else { |i| i.cat == Cat::Light || cave_rock(&i.id) }, &mut out, &mut lit_at, sounds, &mut spaced);
+            // в игре тёмных мест немного: снимок без света дополняется светом другого
+            if o.lights && !s.iter().any(|i| i.cat == Cat::Light) && rng.chance(0.6) {
+                let lights: Vec<&Vec<DecorItem>> = pool.iter().filter(|s| s.iter().any(|i| i.cat == Cat::Light)).collect();
+                if !lights.is_empty() { put(lights[rng.below(lights.len())], |i| i.cat == Cat::Light, &mut out, &mut lit_at, sounds, &mut spaced); }
+            }
+            continue;
+        }
         if !pool.is_empty() && rng.chance(o.density) {
             let s = &pool[rng.below(pool.len())];
-            put(s, false, &mut out, &mut lit_at, sounds, &mut spaced);
+            put(s, |_| true, &mut out, &mut lit_at, sounds, &mut spaced);
             lit = lit || s.iter().any(|i| i.cat == Cat::Light);
         }
         // свет нужен чаще прочего: без него комнаты тёмные
         if o.lights && !lit && rng.chance(0.25 + o.density * 0.5) {
             let lights: Vec<&Vec<DecorItem>> = pool.iter().filter(|s| s.iter().any(|i| i.cat == Cat::Light)).collect();
-            if !lights.is_empty() { put(lights[rng.below(lights.len())], true, &mut out, &mut lit_at, sounds, &mut spaced); }
+            if !lights.is_empty() { put(lights[rng.below(lights.len())], |i| i.cat == Cat::Light, &mut out, &mut lit_at, sounds, &mut spaced); }
         }
         // последний проход: если комната осталась пустой — снимок с настоящей обстановкой, без учёта плотности
         if room && k + 1 == o.mult.clamp(1, 4) {
@@ -1570,7 +2087,7 @@ pub fn decorate_spots_kit(spots: &[(String, V3, usize)], decor: &Decor, o: &Deco
             let had = out[start..].iter().any(|p| real_ids.contains(p.id.as_str()));
             for _ in 0..6 {
                 if had || cand.is_empty() || out[start..].iter().filter(|p| real_ids.contains(p.id.as_str())).count() >= 2 { break; }
-                put(cand[rng.below(cand.len())], false, &mut out, &mut lit_at, sounds, &mut spaced);
+                put(cand[rng.below(cand.len())], |_| true, &mut out, &mut lit_at, sounds, &mut spaced);
             }
         }
         }
@@ -1662,7 +2179,7 @@ pub struct Socket { pub side: usize, pub pos: [f32; 2], pub width: f32, pub floo
 /// все горизонтальные поверхности над точкой (высоты по возрастанию)
 fn surfaces_at(g: &Geom, x: f32, y: f32) -> Vec<f32> {
     let mut v = vec![];
-    for t in &g.tris {
+    for t in g.tris.iter() {
         let (a, b, c) = (t[0], t[1], t[2]);
         if x < a[0].min(b[0]).min(c[0]) || x > a[0].max(b[0]).max(c[0]) || y < a[1].min(b[1]).min(c[1]) || y > a[1].max(b[1]).max(c[1]) { continue; }
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -1697,7 +2214,10 @@ pub fn sockets(g: &Geom) -> Vec<Socket> { sockets_in(g, 0.0) }
 
 /// проёмы; если на краю стороны проёма нет, он ищется глубже, до `max_inset` (колонны и арки по краю залов
 /// крепостей выступают за плоскость стыка)
-pub fn sockets_in(g: &Geom, max_inset: f32) -> Vec<Socket> {
+pub fn sockets_in(g: &Geom, max_inset: f32) -> Vec<Socket> { sockets_by(g, max_inset, false) }
+
+/// `steep` — крутая лестница: взгляд изнутри идёт вдоль ступеней, а не ровно (ровный упирается в них)
+fn sockets_by(g: &Geom, max_inset: f32, steep: bool) -> Vec<Socket> {
     let mut out = vec![];
     if g.is_empty() { return out; }
     const STEP: f32 = 8.0;
@@ -1736,7 +2256,8 @@ pub fn sockets_in(g: &Geom, max_inset: f32) -> Vec<Socket> {
                 let (ix, iy) = at(72.0);
                 let (ox, oy) = at(-2.0 - inset);
                 let z = f + EYE;
-                !g.tris.iter().any(|tr| segment_hits(tr, [ix, iy, z], [ox, oy, z]))
+                let up = if steep { walk_floor(g, ix, iy).map_or(z, |f| f + EYE) } else { z };
+                !g.tris.iter().any(|tr| segment_hits(tr, [ix, iy, up], [ox, oy, z]))
             });
             match ok {
                 Some(f) => {
@@ -1762,6 +2283,40 @@ pub fn rot_socket(s: &Socket, q: usize) -> Socket {
 #[cfg(test)]
 mod tests {
 
+    /// темы пещер: точные списки локаций, замены предметов, общие строки стилей
+    #[test]
+    fn cave_themes_follow_the_listed_cells() {
+        let kits = parse_kits(DEFAULT_KITS);
+        for key in ["moldcave", "mudcave", "lavacave", "bonecave", "pycave"] {
+            let k = kits.iter().find(|k| k.key == key).unwrap();
+            assert!(k.cave && k.themes.len() == 9 && !k.deck.is_empty() && !k.fill.is_empty());
+            let th = |t: &str| k.themes.iter().find(|x| x.key == t).unwrap();
+            assert!(th("sixth").lists("ilunibi, soul's rattle") && th("sixth").lists("abinabi") && !th("sixth").lists("abinabius"));
+            assert!(th("eggmine").lists("gnisis, eggmine") && th("eggmine").lists("shulk egg mine, queen's lair") && !th("eggmine").lists("solstheim, legge"));
+            assert!(th("bandit").lists("milk") && !th("bandit").lists("sud") && th("mage").lists("sud"));
+            assert_eq!(th("diamond").swapped("rock_ebony_03").as_deref(), Some("rock_diamond_03"));
+            assert_eq!(th("diamond").swapped("crate_01_ebony"), None);
+            assert_eq!(th("diamond").swapped("barrel_01").as_deref(), Some("barrel_01"));
+            // в шахтах россыпи грибов нет, в яичных — яйца
+            assert!(k.scatter_of(1 + k.themes.iter().position(|t| t.key == "ebony").unwrap()).is_empty());
+            let egg = 1 + k.themes.iter().position(|t| t.key == "eggmine").unwrap();
+            for ore in ["ebony", "glass", "diamond", "adamant"] { let n = k.themes.iter().position(|t| t.key == ore).unwrap() + 1; assert!(k.veins_of(n)[0].ids.len() == 7 && k.rail_of(n).is_some_and(|r| r.ids.len() == 4) && k.chambers_of(n) > 0.0, "{ore}"); }
+            assert!(k.veins_of(egg).is_empty() && k.rail_of(egg).is_none());
+            assert!(k.scatter_of(egg).is_empty() && k.nests_of(egg)[0].ids == ["egg_kwama00"] && k.nests_of(egg)[0].count == (5, 6) && k.nests_of(egg)[0].keeper == "kwama queen");
+            assert!(k.hang_of(egg)[0].0.len() == 7 && k.chambers_of(egg) > 0.0 && k.chambers_of(0) == 0.0);
+            let mage = 1 + k.themes.iter().position(|t| t.key == "mage").unwrap();
+            assert!(k.clusters_of(0).is_empty() && k.themes[mage - 1].camps.len() == 1);
+            let sixth = 1 + k.themes.iter().position(|t| t.key == "sixth").unwrap();
+            assert!(k.camps_of(sixth).len() == 2 && k.halls_of(sixth) > 1.0 && k.halls_of(mage) == 1.0);
+            let grotto = 1 + k.themes.iter().position(|t| t.key == "grotto").unwrap();
+            assert!(k.water_of(grotto) && !k.water_of(mage) && !k.water_of(0) && k.scatter_of(grotto).is_empty() && k.meadow_of(grotto).len() == 4 && k.meadow_of(mage).is_empty());
+            assert!(th("grotto").lists("mudan grotto") && !th("grotto").lists("mudan") && th("grotto").swapped("ex_dwrv_ruin00").is_none() && th("grotto").swapped("door_dwrv_load00").is_none());
+            let c = &k.clusters_of(mage)[0];
+            assert_eq!((c.ids[0].as_str(), c.sc, c.light.as_str(), c.foot.len()), ("act_crystal_01_pulse", 0.5, "blue_256_pulse", 5));
+            assert!(k.decor_skip.iter().any(|p| pat_match(p, "misc_uniq_egg_of_gold")));
+        }
+    }
+
     /// наборы существ гробниц: «любая» нежить — списки *_all (без них — без окончания), дома, кланы вампиров,
     /// даэдра без кланфиров
     /// правила гробниц: середина зала без мебели и света, редкий свет не гуще заданного, вещи на свободных
@@ -1770,7 +2325,7 @@ mod tests {
     fn tomb_rules_keep_hall_middle_free_and_fill_altars() {
         let kits = parse_kits("[t]\nname = t|t\npieces = mid, wall\nbare = mid | bone*\nspacing = brazier | 600\non_top = altar | 1 | 2 | 70\nensure = chest* | 4\n");
         let kit = &kits[0];
-        let it = |id: &str, cat: Cat, pos: V3| DecorItem { id: id.into(), cat, pos, rot: [0.0; 3], sc: 1.0 };
+        let it = |id: &str, cat: Cat, pos: V3| DecorItem { id: id.into(), cat, pos, rot: [0.0; 3], sc: 1.0, from: 0 };
         let mut d = Decor::default();
         // середина зала: в снимке игры алтарь, жаровня и кость — остаётся только кость
         d.by_piece.insert("mid".into(), vec![vec![it("altar", Cat::Clutter, [0.0; 3]), it("brazier", Cat::Light, [50.0, 0.0, 0.0]), it("bone_a", Cat::Clutter, [-50.0, 0.0, 0.0])]]);
@@ -1967,7 +2522,7 @@ mod tests {
             if mw.recs[r].tag != *b"CELL" || !mw.recs[r].extra.is_empty() { continue; }
             let mut refs = vec![]; let mut ix = HashMap::new(); let mut info = Default::default();
             crate::app::render::parse_cell(&mw, 0, r, &masters, "morrowind.esm", &mut refs, &mut ix, &mut info);
-            cells.push(refs.iter().filter(|e| !e.deleted).filter_map(|e| { let id = e.id.to_lowercase(); Some(SeenRef { tag: *tag_of.get(&id)?, script: scripted.contains(&id), id, pos: e.pos, rot: e.rot, sc: e.scale }) }).collect());
+            cells.push(refs.iter().filter(|e| !e.deleted).filter_map(|e| { let id = e.id.to_lowercase(); Some(SeenRef { tag: *tag_of.get(&id)?, script: scripted.contains(&id), id, pos: e.pos, rot: e.rot, sc: e.scale, to: None }) }).collect());
         }
         let only = std::env::var("MFRCS_KIT").unwrap_or_default();
         for kit in parse_kits(DEFAULT_KITS).into_iter().filter(|k| !k.free && (only.is_empty() || k.key == only)) {
@@ -1978,7 +2533,7 @@ mod tests {
             let st = grid_stairs(&kit, &geoms);
             report += &format!("[{}] лестницы: {:?}\n", kit.key, st.iter().map(|s| (s.id.clone(), s.high.floor, s.low.floor)).collect::<Vec<_>>());
             report += &format!("[{}] деталей {}: {}\n", kit.key, pieces.len(), pieces.iter().map(|p| format!("{}:{}", p.id, kinds(&p.sig).iter().map(|k| (*k as u8).to_string()).collect::<String>())).collect::<Vec<_>>().join(" "));
-            let decor = learn_decor(&kit, &grid_shapes(&kit, &pieces), &cells, &vec![true; cells.len()], &std::collections::HashMap::new());
+            let decor = learn_decor(&kit, &grid_shapes(&kit, &pieces), &cells, &vec![true; cells.len()], &std::collections::HashMap::new(), None);
             report += &format!("  обстановка: ячеек {}, снимков {}: {}\n", decor.cells, decor.snapshots(), decor.by_piece.iter().map(|(k, v)| format!("{k}={}", v.len())).collect::<Vec<_>>().join(" "));
             let gmap: HashMap<String, Geom> = geoms.into_iter().chain(pieces.iter().flat_map(|p| p.with.iter()).filter_map(|w| Some((w.clone(), geom(w)?)))).collect();
             let (mut ok, mut fail, mut seams) = (0, 0, 0);
@@ -2045,7 +2600,7 @@ mod tests {
         let mut zb = vec![f32::MIN; w * h];
         let floor = cellg.values().map(|g| g.min[2]).fold(f32::MAX, f32::min);
         for g in cellg.values() {
-            for t in &g.tris {
+            for t in g.tris.iter() {
                 if t.iter().any(|v| v[2] > floor + 200.0) { continue; }
                 let u = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
                 let v = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];

@@ -101,7 +101,7 @@ impl CheckJob {
 
 fn id(value: &Value) -> &str { value.as_str().unwrap_or_default() }
 
-fn sound_exists(assets: &mut Assets, path: &str) -> bool {
+pub(super) fn sound_exists(assets: &mut Assets, path: &str) -> bool {
     if path.trim().is_empty() { return false; }
     assets.resolve("Sound", path).is_ok()
 }
@@ -125,11 +125,26 @@ fn check_all(files: &[PluginFile], assets: &mut Assets, active: Option<usize>, m
     }
     let present = |tag, name: &str| winners.get(&(tag, name.to_lowercase())).is_some_and(|&(f, r)| !files[f].recs[r].deleted());
     let objects: HashSet<_> = winners.iter().filter(|((tag, _), (f, r))| placeable(tag) && !files[*f].recs[*r].deleted()).map(|((_, name), _)| name.clone()).collect();
+    let objects_owned: HashSet<_> = winners.iter().filter(|((tag, _), (f, r))| super::refform::extra_caps(tag).0 && !files[*f].recs[*r].deleted()).map(|((_, name), _)| name.clone()).collect();
     let mut paths = HashMap::new();
     for (f, file) in files.iter().enumerate() {
         if active.is_some_and(|a| a != f) { continue; }
         let masters = masters_of(file);
         let mut numbers = HashMap::new();
+        // реплика другого типа, чем её тема: в игре такая не показывается
+        let mut topic: Option<(usize, usize)> = None;
+        for r in file.order() {
+            let rec = &file.recs[r];
+            if rec.hidden || rec.deleted() { continue; }
+            if rec.tag == *b"DIAL" { topic = Some((r, super::dialogue::dial_type(file.raw(r)))); }
+            else if let (b"INFO", Some((t, kind))) = (&rec.tag, topic) {
+                let own = super::dialogue::dial_type(file.raw(r));
+                if own != kind {
+                    let name = |i: usize| tl(super::dialogue::TABS.get(i).copied().unwrap_or("?"));
+                    out.push(Issue { file: f, rec: r, kind: tl("Response type differs from its topic"), text: format!("INFO «{}» {}: {} ≠ {}", file.recs[t].id, rec.id, name(own), name(kind)) });
+                }
+            }
+        }
         for (r, rec) in file.recs.iter().enumerate().skip(1) {
             if !step() { return None; }
             if rec.hidden || rec.deleted() { continue; }
@@ -198,6 +213,14 @@ fn check_all(files: &[PluginFile], assets: &mut Assets, active: Option<usize>, m
                         if !name.is_empty() && !present(tag, name) && !(field == "owner" && present(*b"CREA", name)) {
                             issue(tl("Invalid placed reference"), format!("{prefix} · {} «{name}»", tl(label)));
                         }
+                    }
+                    // владелец бывает только у того, что можно взять или использовать; у НПЦ, существа или статика
+                    // это след массового назначения или перепутанного ID
+                    let owned = [id(&reference["owner"]), id(&reference["owner_faction"]), id(&reference["owner_global"])].into_iter().find(|s| !s.is_empty());
+                    if let Some(by) = owned {
+                        let key = ref_id.to_lowercase();
+                        let tag = [*b"NPC_", *b"CREA", *b"LEVC", *b"STAT", *b"BODY"].into_iter().find(|t| present(*t, &key)).filter(|_| !objects_owned.contains(&key));
+                        if let Some(tag) = tag { issue(tl("Owner on an object that cannot be owned"), format!("{prefix} · {} · {} «{by}»", tl(super::ui::type_title(&tag)), tl("Owner"))); }
                     }
                     let target = id(&reference["destination"]["cell"]);
                     if !target.is_empty() && !cells.get(&target.to_lowercase()).is_some_and(|&(f, r)| !files[f].recs[r].deleted()) {
@@ -275,6 +298,59 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn owner_of_an_npc_is_reported_and_never_assigned() {
+        let mut app = crate::app::audit_tests::app();
+        for (tag, id) in [(b"NPC_", "healer"), (b"NPC_", "butcher"), (b"STAT", "rock"), (b"MISC", "cup")] {
+            let mut v = mfrcs::core::template(tag).unwrap();
+            v["id"] = json!(id);
+            app.insert_value(*tag, v).unwrap();
+        }
+        let r = |id: &str, n: u32, owner: Option<&str>| { let mut v = json!({"id": id, "mast_index": 0, "refr_index": n, "temporary": true, "translation": [0., 0., 0.], "rotation": [0., 0., 0.]}); if let Some(o) = owner { v["owner"] = json!(o); } v };
+        let (f, _) = app.insert_value(*b"CELL", json!({"type": "Cell", "flags": "", "name": "Shack", "data": {"flags": "IS_INTERIOR", "grid": [0, 0]},
+            "references": [r("healer", 1, Some("butcher")), r("rock", 2, Some("butcher")), r("cup", 3, Some("healer")), r("butcher", 4, None)]})).unwrap();
+        app.rebuild();
+        let hit: Vec<String> = plugin_checks(&mut app, None).into_iter().filter(|i| i.kind == tl("Owner on an object that cannot be owned")).map(|i| i.text).collect();
+        assert_eq!(hit.len(), 2, "{hit:?}");
+        assert!(hit.iter().any(|t| t.contains("healer [#00:000001]") && t.contains("«butcher»")) && hit.iter().any(|t| t.contains("rock")));
+
+        // массовое назначение: владельца получает только кружка, выделение остаётся целым
+        let (_, rec) = app.find_winner(b"CELL", "Shack").unwrap();
+        app.r3_load_cell(f, rec);
+        app.r3.sel = (0..app.r3.insts.len()).filter(|&i| app.r3.editable(i)).collect();
+        let picked = app.r3.sel_refs().len();
+        assert_eq!(picked, 4);
+        let s = app.r3.insts.iter().find(|s| s.num == 3).unwrap();
+        let src = crate::app::r3edit::RefSrc { owner: s.owner.clone(), num: 3, file: s.file, rec: s.rec };
+        app.open_ref_form(src, "cup");
+        let mut rd = app.pending.iter_mut().chain(app.dlgs.iter_mut()).find_map(|d| match &mut d.kind { crate::app::ui::Kind::Rec(e) => e.rd.take(), _ => None }).unwrap();
+        rd.rv["owner"] = json!("butcher");
+        app.ref_apply_owner(&rd);
+        assert_eq!(app.r3.sel_after.as_ref().map(|s| s.len()), Some(4));
+        let cell = app.files[f].record_json(rec).unwrap();
+        let of = |n: u64| cell["references"].as_array().unwrap().iter().find(|x| x["refr_index"].as_u64() == Some(n)).unwrap()["owner"].as_str().map(str::to_string);
+        assert_eq!((of(1), of(2), of(3), of(4)), (Some("butcher".into()), Some("butcher".into()), Some("butcher".into()), None));
+
+        // форма НПЦ владельца не трогает вовсе: ни назначить, ни снять
+        let item = cell["references"][0].clone();
+        let orig = crate::app::refform::rv_from_item(&item);
+        let mut rv = orig.clone();
+        assert!(crate::app::refform::patch_from_rv(b"NPC_", &item, &rv, &orig).get("owner").is_none());
+        rv["extra"] = json!(false);
+        assert!(crate::app::refform::patch_from_rv(b"NPC_", &item, &rv, &orig).get("owner").is_none());
+    }
+
+    /// выявленные владельцы в настоящем плагине (MFRCS_GAME, MFRCS_PLUGIN)
+    #[test]
+    #[ignore]
+    fn list_wrong_owners_in_real_plugins() {
+        let game = std::path::PathBuf::from(std::env::var("MFRCS_GAME").unwrap());
+        let mut app = crate::app::audit_tests::app();
+        app.files = std::env::var("MFRCS_PLUGIN").unwrap().split(',').map(|p| PluginFile::open(game.join("Data Files").join(p).to_str().unwrap(), Some("windows-1251")).unwrap()).collect();
+        app.rebuild();
+        for i in plugin_checks(&mut app, None).into_iter().filter(|i| i.kind == tl("Owner on an object that cannot be owned")) { println!("ВЛАДЕЛЕЦ {} {}", app.files[i.file].name(), i.text); }
+    }
 
     #[test]
     fn scoped_checks_keep_loaded_dependencies_and_report_missing_sound_paths() {

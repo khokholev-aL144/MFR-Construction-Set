@@ -268,19 +268,26 @@ impl App {
         let patch = Value::Object(patch);
         let mut cache: HashMap<(usize, usize), Value> = HashMap::new();
         let mut ops = vec![];
+        // владелец бывает только у предметов, дверей, контейнеров и активаторов: у НПЦ, существ и статиков ему не место
+        let mut skipped = 0;
+        let picked: Vec<(String, u32)> = self.r3.sel_refs().into_iter().map(|j| (self.r3.insts[j].owner.clone(), self.r3.insts[j].num)).collect();
         for j in self.r3.sel_refs() {
             let s = &self.r3.insts[j];
+            if !extra_caps(&s.tag).0 { skipped += 1; continue; }
             let src = RefSrc { owner: s.owner.clone(), num: s.num, file: s.file, rec: s.rec };
             let (Some(cell), Some(it)) = (self.r3_cell_key_of(&src), self.r3_item_json(&src, &mut cache)) else { continue };
             ops.push(EOp::Item(src, cell, it, patch.clone()));
         }
-        if ops.is_empty() { return; }
+        let ru = super::i18n::is_ru();
+        let rest = if skipped == 0 { String::new() } else if ru { format!("; пропущено (НПЦ, существа, статики): {skipped}") } else { format!("; skipped (NPCs, creatures, statics): {skipped}") };
         let n = ops.len();
-        let mut sa = None;
-        self.r3_commit_keep(ops, &mut sa);
-        self.r3.sel_after = sa;
-        self.r3.reload = true;
-        self.status = (if super::i18n::is_ru() { format!("Владелец применён к выбранным объектам: {n}") } else { format!("Owner applied to the selected objects: {n}") });
+        if n > 0 {
+            self.r3_commit(ops);
+            // пропущенные тоже остаются выбранными
+            self.r3.sel_after = Some(picked);
+            self.r3.reload = true;
+        } else if skipped == 0 { return; }
+        self.status = if ru { format!("Владелец применён к выбранным объектам: {n}{rest}") } else { format!("Owner applied to the selected objects: {n}{rest}") };
     }
 
     /// подпись ячейки как в TES CS: интерьер по имени, экстерьер «регион (x, y)» или имя

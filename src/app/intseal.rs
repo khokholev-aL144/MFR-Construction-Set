@@ -15,7 +15,7 @@ impl World {
     pub fn new() -> World { World { tris: vec![], owner: vec![], bins: HashMap::new(), lo: [f32::MAX; 3], hi: [f32::MIN; 3], stamp: Default::default() } }
     pub fn add(&mut self, g: &Geom, pos: V3, rot: V3, sc: f32, who: usize) {
         let m = super::r3math::obj_matrix(pos, rot, sc);
-        for t in &g.tris {
+        for t in g.tris.iter() {
             let w = [super::r3math::xform_point(&m, t[0]), super::r3math::xform_point(&m, t[1]), super::r3math::xform_point(&m, t[2])];
             let i = self.tris.len() as u32;
             let (mut a, mut b) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -91,7 +91,7 @@ pub fn joint_leak(pieces: &[FreePiece], a: usize, sa: usize, b: usize, sb: usize
     w.add(gb, off, [0.0, 0.0, quarter_rad(dq)], 1.0, 1);
     let fa = FPlace { piece: a, q: 0, pos: [0.0; 3], level: 0, parent: None, entry: None, removed: false };
     let fb = FPlace { piece: b, q: dq, pos: off, level: 0, parent: None, entry: None, removed: false };
-    let mut shield = Geom { tris: vec![], min: [f32::MAX; 3], max: [f32::MIN; 3] };
+    let mut shield = Geom { tris: Default::default(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
     for (fp, skip) in [(&fa, sa), (&fb, sb)] {
         for k in 0..pieces[fp.piece].sockets.len() {
             if k == skip { continue; }
@@ -135,7 +135,7 @@ pub fn plug_leak(pieces: &[FreePiece], a: usize, sa: usize, ga: &Geom, plug: &[(
     w.add(ga, [0.0; 3], [0.0; 3], 1.0, 0);
     for (n, (g, p, q)) in plug.iter().enumerate() { w.add(g, *p, [0.0, 0.0, quarter_rad(*q)], 1.0, n + 1); }
     let fa = FPlace { piece: a, q: 0, pos: [0.0; 3], level: 0, parent: None, entry: None, removed: false };
-    let mut shield = Geom { tris: vec![], min: [f32::MAX; 3], max: [f32::MIN; 3] };
+    let mut shield = Geom { tris: Default::default(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
     for k in 0..pieces[a].sockets.len() {
         if k == sa { continue; }
         let ws = world_socket(pieces, &fa, k);

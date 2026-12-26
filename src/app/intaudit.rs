@@ -537,7 +537,7 @@ fn audit_static_placement() {
             for (label, fp) in variants.iter().take(12) {
                 let Ok(plan) = free_generate(fp, &d.free, &d.joints, kit) else { continue };
                 let mut v = free_build(&plan, &d.free, kit, [0.0; 3]);
-                let o = DecorOpts { lights: true, containers: true, creatures: true, clutter: true, loot: true, density: 0.5, mult: kit.decor_mult.max(1) };
+                let o = DecorOpts { lights: true, containers: true, creatures: true, clutter: true, loot: true, goods: 0, density: 0.5, mult: kit.decor_mult.max(1) };
                 v.extend(decorate_spots_kit(&free_spots(&plan, &d.free, [0.0; 3]), &d.decor[0], &o, fp.seed, kit));
                 let att = attach_decor(&v, &d.decor[0], &o, fp.seed, kit);
                 v.extend(att);

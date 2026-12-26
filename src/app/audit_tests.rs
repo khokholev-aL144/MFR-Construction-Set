@@ -433,6 +433,28 @@ fn cell_view_and_dialogue_receive_cyrillic_typeahead() {
         let (fi, ri) = if dialogue { app.topic } else { app.cv_sel }.expect("letter selects a row");
         assert_eq!(app.files[fi].recs[ri].id, expected);
     }
+    // окно «New Topic»: буквы сразу идут в поле, а не в список тем; Enter создает тему, Esc закрывает окно
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut frame = |app: &mut super::ui::App, t: f64, events: Vec<Event>| {
+        let input = egui::RawInput { time: Some(t), screen_rect: Some(screen), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { app.dialogue_ui(ui); }); });
+    };
+    let before = app.topic;
+    app.dl.new_topic = Some(String::new());
+    frame(&mut app, 6.0, vec![]);
+    frame(&mut app, 6.1, vec![Event::Text("Ба".into())]);
+    frame(&mut app, 6.2, vec![Event::Text("за".into())]);
+    assert_eq!(app.dl.new_topic.as_deref(), Some("База"));
+    assert_eq!(app.topic, before);
+    frame(&mut app, 6.3, vec![key(egui::Key::Escape)]);
+    assert!(app.dl.new_topic.is_none());
+    assert_eq!(app.topic, before);
+    app.dl.new_topic = Some(String::new());
+    frame(&mut app, 7.0, vec![]);
+    frame(&mut app, 7.1, vec![Event::Text("База".into())]);
+    frame(&mut app, 7.2, vec![key(egui::Key::Enter)]);
+    let (fi, ri) = app.topic.expect("the new topic is selected");
+    assert_eq!(app.files[fi].recs[ri].id, "База");
 }
 
 #[test]
@@ -2057,4 +2079,80 @@ fn land_texture_paint_uses_the_active_plugin_numbering() {
     assert!(ltex.contains(&("Roots".to_string(), roots as u32 - 1)), "{ltex:?}");
     assert!(ltex.contains(&("Dirt".to_string(), dirt as u32 - 1)), "{ltex:?}");
     assert!(a.recs.iter().any(|r| &r.tag == b"LAND"));
+}
+
+/// повреждённые плагины (обрезанные, с испорченными байтами) не должны ронять редактор: открытие, разбор записей в JSON
+/// и разбор ячеек для окна рендера. Источник — любой esp из переменной MFRCS_FUZZ_ESP
+#[test]
+#[ignore]
+fn damaged_plugins_do_not_panic() {
+    let Ok(path) = std::env::var("MFRCS_FUZZ_ESP") else { return };
+    let src = std::fs::read(path).unwrap();
+    let runs: u64 = std::env::var("MFRCS_FUZZ_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n.max(1) as u64) as usize };
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut bad: Vec<String> = vec![];
+    let (mut opened, mut slow) = (0, 0.0f32);
+    for run in 0..runs {
+        let mut b = src.clone();
+        for _ in 0..1 + rnd(6) {
+            let p = rnd(b.len());
+            match rnd(4) { 0 => b[p] = rnd(256) as u8, 1 => { for k in p..(p + 4).min(b.len()) { b[k] = 0xFF; } } 2 => { for k in p..(p + 4).min(b.len()) { b[k] = 0; } } _ => { b.truncate(p.max(8)); } }
+        }
+        let t = std::time::Instant::now();
+        let r = std::panic::catch_unwind(|| {
+            let Ok(f) = mfrcs::core::PluginFile::from_bytes("fuzz.esp", b.clone(), Some("windows-1251")) else { return false };
+            for i in 0..f.recs.len() {
+                let _ = f.record_json(i);
+                if f.recs[i].tag == *b"CELL" {
+                    let (mut refs, mut ix, mut info) = (vec![], Default::default(), Default::default());
+                    let masters = super::render::masters_of(&f);
+                    super::render::parse_cell(&f, 0, i, &masters, "fuzz.esp", &mut refs, &mut ix, &mut info);
+                }
+                let _ = super::render::subs(f.raw(i));
+            }
+            true
+        });
+        slow = slow.max(t.elapsed().as_secs_f32());
+        match r { Ok(o) => opened += usize::from(o), Err(e) => bad.push(format!("{run}: {:?}", e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string())))) }
+    }
+    std::panic::set_hook(hook);
+    println!("прогонов {runs}, открылось {opened}, паник {}, самый долгий {slow:.2} с", bad.len());
+    for b in bad.iter().take(10) { println!("  {b}"); }
+    assert!(bad.is_empty());
+}
+
+#[test]
+fn new_responses_take_the_type_of_their_topic() {
+    use serde_json::json;
+    let mut app = app();
+    let a = app.active.expect("active plugin");
+    let info = |id: &str| json!({
+        "type": "DialogueInfo", "flags": "", "id": id, "prev_id": "", "next_id": "",
+        "data": {"dialogue_type":"Journal", "disposition":10, "speaker_rank":-1, "speaker_sex":"Any", "player_rank":-1},
+        "speaker_id": "", "speaker_race": "", "speaker_class": "", "speaker_faction": "", "speaker_cell": "", "player_faction": "",
+        "sound_path": "", "text": "Entry", "filters": [], "script_text": ""
+    });
+    // первая реплика файлов — из журнала, как в Morrowind.esm: она служит образцом
+    let journal = app.files[a].insert_new(0, json!({"type":"Dialogue", "flags":"", "id":"a_journal", "dialogue_type":"Journal"})).unwrap();
+    app.files[a].insert_new(journal, info("77")).unwrap();
+    app.rebuild();
+    let kinds = |app: &super::ui::App| -> Vec<String> { app.topic_infos.iter().map(|&(f, r)| app.files[f].record_json(r).unwrap()["data"]["dialogue_type"].as_str().unwrap().to_string()).collect() };
+    for kind in ["Topic", "Greeting", "Journal"] {
+        let (f, r) = app.insert_value(*b"DIAL", json!({"type":"Dialogue", "flags":"", "id": format!("new {kind}"), "dialogue_type": kind})).unwrap();
+        app.load_topic(f, r);
+        app.new_info_in_empty_topic();
+        assert_eq!(kinds(&app), [kind]);
+        app.info_insert(0, false, 0);
+        assert_eq!(kinds(&app), [kind, kind]);
+    }
+    let kind = super::i18n::tl("Response type differs from its topic");
+    let wrong = |app: &mut super::ui::App| super::pluginchecks::plugin_checks(app, Some(a)).iter().filter(|x| x.kind == kind).count();
+    assert_eq!(wrong(&mut app), 0);
+    let topic = app.files[a].insert_new(0, json!({"type":"Dialogue", "flags":"", "id":"broken", "dialogue_type":"Topic"})).unwrap();
+    app.files[a].insert_new(topic, info("78")).unwrap();
+    app.rebuild();
+    assert_eq!(wrong(&mut app), 1);
 }

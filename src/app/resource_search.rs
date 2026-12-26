@@ -75,6 +75,26 @@ fn texture_candidates(path: &str) -> impl Iterator<Item = String> + '_ {
         .chain(extension(file, "tga"))
 }
 
+fn texture_of(name: &str) -> String {
+    if name.to_lowercase().replace('/', "\\").contains("bookart\\") {
+        format!("bookart\\{}", resource_path(3, name))
+    } else { resource_path(TEXTURE, name) }
+}
+
+/// текстуры меша, которых не найдёт ни игра, ни TES CS
+pub(super) fn missing_textures(bytes: &[u8], assets: &mut super::assets::Assets, seen: &mut HashMap<String, bool>) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (_, _, name) in nif_fields(bytes).unwrap_or_default() {
+        let tex = texture_of(&name);
+        let found = *seen.entry(tex.clone()).or_insert_with(|| texture_candidates(&tex).any(|path| match path.strip_prefix("bookart\\") {
+            Some(art) => assets.exists("BookArt", art),
+            None => assets.exists("Textures", &path),
+        }));
+        if !found && !lost.contains(&name) { lost.push(name); }
+    }
+    lost
+}
+
 fn same_asset(kind: usize, wanted: &str, candidate: &str) -> bool {
     let found = resource_path(kind, candidate);
     if let Some(path) = wanted.strip_prefix(".\\") { return found == path; }
@@ -95,9 +115,7 @@ fn report_model(
     match outcome {
         Ok(fields) => {
             for (_, _, name) in fields {
-                let tex = if name.to_lowercase().replace('/', "\\").contains("bookart\\") {
-                    format!("bookart\\{}", resource_path(3, &name))
-                } else { resource_path(TEXTURE, &name) };
+                let tex = texture_of(&name);
                 match search {
                     Search::Missing if !texture_candidates(&tex).any(|candidate| textures.contains(&candidate)) => {
                         report.results.insert(format!("{shown}  →  {name}"));
@@ -611,7 +629,15 @@ mod tests {
         fs::write(dir.join("openmw.cfg"), format!("data=\"{}\"", external.display())).unwrap();
         let missing = scan(&dir, &Search::Missing, &tx);
         assert!(missing.results.iter().any(|row| row.contains("bg1/gold.tga")));
+        // «Test Models» ищет текстуры так же; игра берёт текстуру и из корня Textures
+        let mesh = fs::read(root.join("Meshes/test.nif")).unwrap();
+        let lost = || missing_textures(&mesh, &mut super::super::assets::Assets::new(dir.clone()), &mut HashMap::new());
+        assert_eq!(lost(), ["bg1/gold.tga"]);
+        fs::write(root.join("Textures/gold.dds"), b"fixture").unwrap();
+        assert!(lost().is_empty());
+        fs::remove_file(root.join("Textures/gold.dds")).unwrap();
         fs::write(root.join("Textures/bg1/gold.dds"), b"fixture").unwrap();
+        assert!(lost().is_empty());
         assert!(scan(&dir, &Search::Missing, &tx).results.is_empty());
 
         let header = chunk(b"TES3", &chunk(b"HEDR", &[0; 300], false), true);

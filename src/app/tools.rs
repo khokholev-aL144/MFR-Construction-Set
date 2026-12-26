@@ -272,6 +272,14 @@ pub fn find_junk(files: &[PluginFile], active: usize) -> Vec<CleanItem> {
             }
         }
     }
+    // заголовок темы, равный мастеру, нужен репликам под ним: без него они попали бы в соседнюю тему
+    let junk: std::collections::HashSet<usize> = out.iter().filter(|i| i.cat == 0 || i.cat == 2).map(|i| i.rec).collect();
+    let mut busy = std::collections::HashSet::new();
+    let mut topic = None;
+    for i in a.order() {
+        match &a.recs[i].tag { b"DIAL" => topic = Some(i), b"INFO" => if !junk.contains(&i) { busy.extend(topic); }, _ => {} }
+    }
+    out.retain(|i| !busy.contains(&i.rec));
     out
 }
 

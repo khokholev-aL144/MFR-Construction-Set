@@ -12,7 +12,7 @@ use std::collections::HashMap;
 pub struct UseBy { pub tag: String, pub id: String, pub count: u32, pub file: usize, pub rec: usize }
 pub struct UseCell { pub name: String, pub grid: String, pub count: u32, pub key: CellKey, pub first: Option<(String, u32)> }
 
-pub struct UseRep { pub id: String, pub by: Vec<UseBy>, pub cells: Vec<UseCell>, pub sel_by: Option<usize>, pub sel_cell: Option<usize> }
+pub struct UseRep { pub tag: [u8; 4], pub id: String, pub by: Vec<UseBy>, pub cells: Vec<UseCell>, pub sel_by: Option<usize>, pub sel_cell: Option<usize> }
 
 pub(super) fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || hay.len() < needle.len() { return false; }
@@ -99,7 +99,7 @@ impl App {
             cells.push(UseCell { name, grid, count, key, first });
         }
         cells.sort_by(|a, b| (a.grid != "Interior", a.name.to_lowercase(), a.grid.clone()).cmp(&(b.grid != "Interior", b.name.to_lowercase(), b.grid.clone())));
-        UseRep { id, by, cells, sel_by: None, sel_cell: None }
+        UseRep { tag: self.files[f].recs[r].tag, id, by, cells, sel_by: None, sel_cell: None }
     }
 
     /// ссылки на ID, которые TES CS после удаления записи считает битыми: размещённые копии в ячейках
@@ -152,6 +152,14 @@ impl App {
 
     pub fn open_use_report(&mut self, f: usize, r: usize) {
         let rep = self.build_use_report(f, r);
+        // отчёт этой записи уже открыт (возможно, под другим окном): обновляется и поднимается он, второй такой же не нужен
+        if let Some((uid, old)) = self.dlgs.iter_mut().chain(self.pending.iter_mut()).filter(|d| d.open)
+            .find_map(|d| { let uid = d.uid; match &mut d.kind { Kind::Use(u) if u.tag == rep.tag && u.id.eq_ignore_ascii_case(&rep.id) => Some((uid, u)), _ => None } })
+        {
+            *old = rep;
+            self.raise_req.push(uid);
+            return;
+        }
         let title = format!("Use Report: {}", rep.id);
         self.open_dlg(title, [580.0, 690.0], Kind::Use(rep));
     }
@@ -165,10 +173,12 @@ impl App {
         l.lab(ui, 20.0, 24.0, tl("Used by these objects:"));
         let rc = l.r(20.0, 44.0, 540.0, 262.0);
         let heads: Vec<String> = ["Type", "Object ID", "Ref Count"].iter().map(|s| tl(s).to_string()).collect();
-        ui.data_mut(|d| { d.insert_temp(egui::Id::new("use_by").with("hlines"), true); d.insert_temp(egui::Id::new("use_cells").with("hlines"), true); });
+        // у каждого отчёта свои таблицы: клавиши и выбор не переходят в другой открытый отчёт
+        let (id_by, id_cells) = (egui::Id::new(("use_by", u.tag, u.id.as_str())), egui::Id::new(("use_cells", u.tag, u.id.as_str())));
+        ui.data_mut(|d| { d.insert_temp(id_by.with("hlines"), true); d.insert_temp(id_cells.with("hlines"), true); });
         let sel_by = u.sel_by;
         let out = ui.scope_builder(egui::UiBuilder::new().max_rect(rc), |ui| {
-            grid(ui, egui::Id::new("use_by"), Vec2::new(rc.width(), rc.height()), &heads, &[100.0, 300.0, 120.0], u.by.len(), 24.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), 28.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), None,
+            grid(ui, id_by, Vec2::new(rc.width(), rc.height()), &heads, &[100.0, 300.0, 120.0], u.by.len(), 24.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), 28.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), None,
                 &|i| sel_by == Some(i),
                 &mut |i, c| { let b = &u.by[i]; GCell::new(match c { 0 => b.tag.clone(), 1 => b.id.clone(), _ => b.count.to_string() }) },
                 &mut |_ui, _i| {})
@@ -181,7 +191,7 @@ impl App {
         let heads: Vec<String> = ["Cell Name", "Grid", "Ref Count"].iter().map(|s| tl(s).to_string()).collect();
         let sel_cell = u.sel_cell;
         let out = ui.scope_builder(egui::UiBuilder::new().max_rect(rc), |ui| {
-            grid(ui, egui::Id::new("use_cells"), Vec2::new(rc.width(), rc.height()), &heads, &[300.0, 120.0, 120.0], u.cells.len(), 24.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), 28.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), None,
+            grid(ui, id_cells, Vec2::new(rc.width(), rc.height()), &heads, &[300.0, 120.0, 120.0], u.cells.len(), 24.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), 28.0 * l.r(0.0, 0.0, 1.0, 1.0).height(), None,
                 &|i| sel_cell == Some(i),
                 &mut |i, c| { let b = &u.cells[i]; GCell::new(match c { 0 => b.name.clone(), 1 => b.grid.clone(), _ => b.count.to_string() }) },
                 &mut |_ui, _i| {})
@@ -195,5 +205,84 @@ impl App {
             match first { Some((ow, n)) => self.goto_object(&key, Focus::Obj(ow, n)), None => {} }
         }
         close
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn click(ctx: &egui::Context, app: &mut App, t: &mut f64, at: egui::Pos2, times: usize) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1000.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            *t += 0.03;
+            let _ = ctx.run(egui::RawInput { time: Some(*t), screen_rect: Some(screen), events, ..Default::default() }, |ctx| app.show_dialogs(ctx));
+        };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![]);
+        for _ in 0..times {
+            for pressed in [true, false] { frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]); }
+        }
+        frame(vec![]);
+        *t += 1.0;
+    }
+
+    /// два открытых отчёта: строки обоих выделяются щелчком и открываются двойным щелчком
+    #[test]
+    fn two_open_reports_both_answer_clicks() {
+        let mut app = crate::app::audit_tests::app();
+        app.st.sep_windows = false;
+        for id in ["ur_a", "ur_b"] {
+            app.insert_value(*b"MISC", json!({ "type": "MiscItem", "flags": "", "id": id, "name": "", "script": "", "mesh": "", "icon": "", "data": { "weight": 1.0, "value": 1, "flags": "" } })).unwrap();
+            app.insert_value(*b"LEVI", json!({ "type": "LeveledItem", "flags": "", "id": format!("list_{id}"), "leveled_item_flags": "", "chance_none": 0, "items": [[id, 1]] })).unwrap();
+        }
+        app.rebuild();
+        let rec = |app: &App, id: &str| app.win[&("MISC".to_string(), id.to_string())];
+        let (a, b) = (rec(&app, "ur_a"), rec(&app, "ur_b"));
+        app.open_use_report(a.0, a.1);
+        app.open_use_report(b.0, b.1);
+        app.open_use_report(a.0, a.1);
+        assert_eq!(app.dlgs.len() + app.pending.len(), 2, "повторный вызов поднимает уже открытый отчёт");
+        let ctx = egui::Context::default();
+        let mut t = 1.0;
+        click(&ctx, &mut app, &mut t, egui::pos2(1790.0, 990.0), 1);
+        app.dlgs[0].pos = Some(egui::pos2(20.0, 20.0));
+        let uids: Vec<u64> = app.dlgs.iter().map(|d| d.uid).collect();
+        // первая строка верхней таблицы ищется перебором точек сверху вниз
+        for uid in uids {
+            app.raise_req.push(uid);
+            click(&ctx, &mut app, &mut t, egui::pos2(1790.0, 990.0), 1);
+            let sel = |app: &App| app.dlgs.iter().find(|d| d.uid == uid).and_then(|d| match &d.kind { Kind::Use(u) => u.sel_by, _ => None });
+            let pos = app.dlgs.iter().find(|d| d.uid == uid).unwrap().pos.unwrap();
+            let mut hit = None;
+            for y in (60..170).step_by(8) {
+                let at = pos + egui::vec2(150.0, y as f32);
+                click(&ctx, &mut app, &mut t, at, 1);
+                if sel(&app).is_some() { hit = Some(at); break; }
+            }
+            let at = hit.expect("щелчок выделяет строку отчёта");
+            let n = app.dlgs.len();
+            click(&ctx, &mut app, &mut t, at, 2);
+            let form = app.dlgs.iter().chain(&app.pending).position(|d| matches!(d.kind, Kind::Rec(_))).expect("двойной щелчок открывает список");
+            assert_eq!(app.dlgs.len() + app.pending.len(), n + 1);
+            if form < app.dlgs.len() { app.dlgs.remove(form); } else { app.pending.clear(); }
+        }
+    }
+
+    /// звук существа и фракция открываются в своём окне-списке на нужной записи, а не пустой формой
+    #[test]
+    fn records_edited_in_list_windows_open_there() {
+        use crate::app::lists::LK;
+        let mut app = crate::app::audit_tests::app();
+        app.st.sep_windows = false;
+        for i in ["a", "b"] { app.insert_value(*b"SNDG", json!({ "type": "SoundGen", "flags": "", "id": format!("cr000{i}"), "sound_gen_type": "Moan", "creature": "", "sound": "" })).unwrap(); }
+        app.rebuild();
+        let at = app.win[&("SNDG".to_string(), "cr000b".to_string())];
+        app.open_editor(at.0, at.1);
+        let (ctx, mut t) = (egui::Context::default(), 1.0);
+        click(&ctx, &mut app, &mut t, egui::pos2(1790.0, 990.0), 1);
+        let open: Vec<_> = app.dlgs.iter().chain(&app.pending).map(|d| match &d.kind { Kind::Sel(s) => (s.lk == LK::SoundGen, s.sel), _ => (false, None) }).collect();
+        assert_eq!(open, [(true, Some(at))]);
     }
 }

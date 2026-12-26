@@ -13,7 +13,7 @@ use std::rc::Rc;
 /// идущая замена текста: обрабатывается по кадрам, чтобы окно не зависало и показывало ход работы
 pub struct ReplJob { pub recs: Vec<usize>, pub pos: usize, pub everywhere: bool, pub subs: usize, pub changed: usize, pub re: regex::Regex, pub to: String, pub literal: bool, pub file: usize, pub grp: u32, pub long: Vec<String> }
 
-pub struct SrWin { pub v: Value, pub ids: Rc<Vec<String>>, pub last_sel: Option<(String, u32)> }
+pub struct SrWin { pub v: Value, pub ids: Rc<Vec<String>>, pub last_sel: Option<(String, u32)>, /* почему последняя попытка ничего не нашла: пишется в самом окне */ pub err: String }
 
 /// строка предпросмотра замены в листах и контейнерах
 pub struct SrRow { pub on: bool, pub kind: &'static str, pub rec_id: String, pub detail: String, pub key: (String, String), pub value: Value, pub n: usize }
@@ -90,11 +90,15 @@ impl App {
         // выбранный в окне рендера объект сразу становится предметом поиска, а замена — следующий ID того же типа
         let (a, b) = match self.sr_selected() {
             Some((_, _, id)) => { let next = self.sr_next_id(&id); (id, next) }
-            None => (ids.first().cloned().unwrap_or_default(), ids.get(1).cloned().unwrap_or_default()),
+            // без выбранного объекта окно помнит ID прошлой замены, пока они есть в файлах
+            None => match self.sr_last.clone().filter(|(a, b)| [a, b].iter().all(|x| self.win_placeable(&x.to_lowercase()).is_some())) {
+                Some(p) => p,
+                None => (ids.first().cloned().unwrap_or_default(), ids.get(1).cloned().unwrap_or_default()),
+            },
         };
         let [placed, cur, sel, lists, conts] = self.sr_options;
-        let win = SrWin { v: json!({ "from": a, "to": b, "cur": cur, "sel": sel, "placed": placed, "lists": lists, "conts": conts }), ids, last_sel: None };
-        self.open_tool(Kind::Sr(win), "Search & Replace", [475.0, 410.0]);
+        let win = SrWin { v: json!({ "from": a, "to": b, "cur": cur, "sel": sel, "placed": placed, "lists": lists, "conts": conts }), ids, last_sel: None, err: String::new() };
+        self.open_tool(Kind::Sr(win), "Search & Replace", [475.0, 450.0]);
     }
 
     /// выбранный в окне рендера объект плагина: владелец, номер, ID
@@ -106,7 +110,7 @@ impl App {
     }
 
     pub fn sr_dialog(&mut self, ui: &mut Ui, s: &mut SrWin) -> bool {
-        let l = Lay::begin(ui, [475.0, 410.0], 28.0);
+        let l = Lay::begin(ui, [475.0, 450.0], 28.0);
         let ru = is_ru();
         // выбрали в окне рендера другой объект: он становится предметом поиска
         match self.sr_selected() {
@@ -122,6 +126,7 @@ impl App {
             }
             None => s.last_sel = None,
         }
+        let before = s.v.clone();
         let loaded = self.r3.cell.is_some();
         let (mut placed, mut lists, mut conts) = (w::gb(&s.v, "/placed"), w::gb(&s.v, "/lists"), w::gb(&s.v, "/conts"));
         l.lab(ui, 20.0, 38.0, tl("Search for"));
@@ -147,19 +152,22 @@ impl App {
         } else if self.active.is_none() {
             if ru { "Активного плагина нет: замена создаст новый плагин со всеми загруженными мастерами (Файл → Данные → «Сделать активным», чтобы писать в свой)." } else { "No active plugin: replacing creates a new plugin with all loaded masters (File → Data → Set as Active to write into yours)." }
         } else if ru { "Замена записывается только в активный плагин. Сами записи объектов (ID) не меняются. Без окна рендера расставленные объекты меняются во всех ячейках. В листах и контейнерах перед заменой показывается список. Скрипты и диалоги не трогаются." } else { "Changes are written to the active plugin only. Object records (IDs) are not changed. With no cell loaded, placed objects are replaced in all cells. Lists and containers are previewed before replacing. Scripts and dialogues are not touched." };
-        l.at(ui, 20.0, 260.0, 435.0, 76.0, |ui, _| { ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap()); });
+        if s.v != before { s.err.clear(); }
+        let text = if s.err.is_empty() { egui::RichText::new(note).weak() } else { egui::RichText::new(s.err.as_str()).color(w::RED) };
+        l.at(ui, 20.0, 260.0, 435.0, 114.0, |ui, _| { ui.add(egui::Label::new(text).wrap()); });
         let from = w::gs(&s.v, "/from");
         let to = w::gs(&s.v, "/to");
+        self.sr_last = Some((from.clone(), to.clone()));
         let ok_en = !self.files.is_empty() && !from.is_empty() && !to.is_empty() && !from.eq_ignore_ascii_case(&to) && (placed || lists || conts) && !scope_unavailable;
         let mut close = false;
-        if l.btn(ui, 110.0, 340.0, 110.0, 40.0, tl("OK"), ok_en) {
+        if l.btn(ui, 110.0, 380.0, 110.0, 40.0, tl("OK"), ok_en) {
             if lists || conts {
-                match self.sr_preview(&from, &to, placed, cur, sel, lists, conts) { Ok(p) => { self.open_dlg("Search & Replace", [760.0, 560.0], Kind::SrPrev(p)); close = true; } Err(e) => self.status = e }
+                match self.sr_preview(&from, &to, placed, cur, sel, lists, conts) { Ok(p) => { self.open_dlg("Search & Replace", [760.0, 560.0], Kind::SrPrev(p)); self.status.clear(); close = true; } Err(e) => { self.status = e.clone(); s.err = e; } }
             } else {
-                match self.sr_run(&from, &to, true, cur, sel, false, vec![], vec![]) { Ok(()) => close = true, Err(e) => self.status = e }
+                match self.sr_run(&from, &to, true, cur, sel, false, vec![], vec![]) { Ok(()) => close = true, Err(e) => { self.status = e.clone(); s.err = e; } }
             }
         }
-        if l.btn(ui, 255.0, 340.0, 110.0, 40.0, tl("Cancel"), true) { close = true; }
+        if l.btn(ui, 255.0, 380.0, 110.0, 40.0, tl("Cancel"), true) { close = true; }
         close
     }
 
@@ -196,9 +204,14 @@ impl App {
 
     /// дописывает активному плагину недостающие мастера найденных объектов (шаг входит в текущую группу отмены)
     fn sr_connect_masters(&mut self, from: &str, cur: bool, sel: bool) -> Vec<String> {
-        let Some(a) = self.active else { return vec![] };
         let Ok(srcs) = self.sr_sources(from, cur, sel) else { return vec![] };
-        let need = self.sr_missing_masters(a, &srcs);
+        self.connect_masters_for(&srcs)
+    }
+
+    /// то же для готового списка объектов
+    pub(super) fn connect_masters_for(&mut self, srcs: &[(RefSrc, CellKey)]) -> Vec<String> {
+        let Some(a) = self.active else { return vec![] };
+        let need = self.sr_missing_masters(a, srcs);
         if need.is_empty() || super::render::masters_of(&self.files[a]).len() + need.len() > 255 { return vec![]; }
         let list: Vec<(String, u64)> = need.iter().map(|&f| { let fl = &self.files[f]; (fl.name(), std::fs::metadata(&fl.path).map(|m| m.len()).unwrap_or(fl.bytes.len() as u64)) }).collect();
         let snap = self.files[a].snap(0);
@@ -242,7 +255,7 @@ impl App {
         Ok(srcs)
     }
 
-    fn sr_skip_notes(skipped: &std::collections::BTreeMap<String, usize>) -> Vec<String> {
+    pub(super) fn sr_skip_notes(skipped: &std::collections::BTreeMap<String, usize>) -> Vec<String> {
         skipped.iter().map(|(m, n)| if is_ru() { format!("Пропущено объектов: {n}, их мастер {m} не подключён к активному плагину") } else { format!("Skipped {n} objects: their master {m} is not a master of the active plugin") }).collect()
     }
 
@@ -317,6 +330,8 @@ impl App {
             let detail = if merged > 0 { if ru { format!("строк: {n}, из них сложено с имеющейся: {merged}") } else { format!("lines: {n}, summed into an existing line: {merged}") } } else if ru { format!("строк: {n}") } else { format!("lines: {n}") };
             rows.push(SrRow { on: true, kind: tag, rec_id: id, detail, key, value: v, n });
         }
+        // если замена вообще не предмет и не существо, хватает одной строки об этом
+        if to_tag.is_none() { blocked.clear(); }
         for (t, c) in blocked {
             let name = match t { "LEVI" => "Leveled Item", "LEVC" => "Leveled Creature", "CONT" => "Container", "NPC_" => "NPC", _ => "Creature" };
             notes.push(if ru { format!("Не подходит по типу, пропущено: {name} — {c}") } else { format!("Type mismatch, skipped: {name} — {c}") });
@@ -328,8 +343,10 @@ impl App {
     /// список найденного перед заменой в листах и контейнерах
     fn sr_preview(&mut self, from: &str, to: &str, placed: bool, cur: bool, sel: bool, lists: bool, conts: bool) -> Result<SrPrev, String> {
         let (rows, mut notes) = self.sr_collect_lists(from, to, lists, conts);
+        let mut none_placed = false;
         let pc = if placed {
-            let (ops, mut skipped) = self.sr_placed_ops(from, to, cur, sel).unwrap_or_default();
+            // ошибка поиска в ячейках не мешает листам и контейнерам: она станет строкой в списке
+            let (ops, mut skipped) = self.sr_placed_ops(from, to, cur, sel).unwrap_or_else(|e| { notes.push(e); Default::default() });
             let mut extra = 0;
             if self.sr_add_masters {
                 if let (Some(a), Ok(srcs)) = (self.active, self.sr_sources(from, cur, sel)) {
@@ -340,9 +357,20 @@ impl App {
                 }
             }
             notes.extend(Self::sr_skip_notes(&skipped));
-            Some(ops.len() + extra)
+            let n = ops.len() + extra;
+            none_placed = n == 0 && skipped.is_empty();
+            // в ячейках предмета нет: замена идёт так же, как без галочки «Расставленные объекты»
+            (n > 0).then_some(n)
         } else { None };
-        if rows.is_empty() && pc.unwrap_or(0) == 0 { return Err(if is_ru() { "Ничего для замены не нашлось".into() } else { "Nothing to replace".into() }); }
+        if rows.is_empty() && pc.is_none() {
+            // сами причины (не тот тип, нет мастера) важнее общей фразы
+            let place = if is_ru() { [(placed, "ячейки"), (lists, "левел-листы"), (conts, "контейнеры и инвентари")] } else { [(placed, "cells"), (lists, "leveled lists"), (conts, "containers and inventories")] };
+            let place = place.iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
+            let mut e = if is_ru() { format!("Заменить «{from}» нечего. Проверено: {place}.") } else { format!("Nothing to replace for \"{from}\". Checked: {place}.") };
+            for n in &notes { e.push(' '); e.push_str(n); e.push('.'); }
+            return Err(e);
+        }
+        if none_placed { notes.push(if is_ru() { "В ячейках этот объект не стоит, меняются только записи ниже".into() } else { "This object is not placed in any cell in scope: only the records below are changed".into() }); }
         Ok(SrPrev { from: from.to_string(), to: to.to_string(), cur, sel, placed: pc, placed_on: true, rows, notes })
     }
 
@@ -600,6 +628,49 @@ mod session_tests {
         assert_eq!(reopened.v["lists"], json!(true));
         assert_eq!(reopened.v["cur"], json!(false));
         assert_eq!(crate::app::audit_tests::app().sr_options, [true, false, false, false, false]);
+    }
+
+    /// щит, которого нет ни в одной ячейке, а только в списке и сундуке: галочка «Расставленные объекты» не мешает замене
+    #[test]
+    fn an_item_absent_from_cells_is_replaced_with_placed_objects_checked() {
+        let mut app = crate::app::audit_tests::app();
+        for id in ["sr_old", "sr_new"] {
+            app.insert_value(*b"MISC", json!({ "type": "MiscItem", "flags": "", "id": id, "name": "", "script": "", "mesh": "", "icon": "", "data": { "weight": 1.0, "value": 1, "flags": "" } })).unwrap();
+        }
+        app.insert_value(*b"STAT", json!({ "type": "Static", "flags": "", "id": "sr_stat", "mesh": "" })).unwrap();
+        app.insert_value(*b"LEVI", json!({ "type": "LeveledItem", "flags": "", "id": "sr_list", "leveled_item_flags": "", "chance_none": 0, "items": [["sr_old", 1]] })).unwrap();
+        app.insert_value(*b"CONT", json!({ "type": "Container", "flags": "", "id": "sr_cont", "name": "", "mesh": "", "script": "", "encumbrance": 10.0, "container_flags": "", "inventory": [[1, "sr_old"]] })).unwrap();
+        app.rebuild();
+        app.undo.clear();
+        let start = app.files[0].to_bytes();
+        for _ in 0..2 {
+            let p = app.sr_preview("sr_old", "sr_new", true, false, false, true, true).unwrap();
+            assert_eq!((p.rows.len(), p.placed), (2, None));
+            assert_eq!(p.notes.len(), 1, "сказано, что в ячейках его нет");
+            app.sr_run("sr_old", "sr_new", p.placed.is_some(), false, false, true, p.rows.iter().collect(), vec![]).unwrap();
+            assert!(app.sr_preview("sr_old", "sr_new", true, false, false, true, true).is_err());
+            assert_eq!(app.sr_preview("sr_new", "sr_old", true, false, false, true, true).unwrap().rows.len(), 2);
+            app.do_undo();
+            assert_eq!(app.files[0].to_bytes(), start);
+        }
+        // причина отказа названа: статик в список и сундук не положить
+        let Err(e) = app.sr_preview("sr_old", "sr_stat", true, false, false, true, true) else { panic!("a static cannot go into a list") };
+        assert!(e.contains("sr_old") && e.contains("sr_stat"), "{e}");
+    }
+
+    #[test]
+    fn the_dialog_reopens_with_the_last_ids() {
+        let mut app = crate::app::audit_tests::app();
+        for id in ["a_st", "b_st", "c_st"] { app.insert_value(*b"STAT", json!({ "type": "Static", "flags": "", "id": id, "mesh": "" })).unwrap(); }
+        app.rebuild();
+        let mut ids = |last: Option<(&str, &str)>| {
+            app.sr_last = last.map(|(a, b)| (a.to_string(), b.to_string()));
+            app.open_sr();
+            let Kind::Sr(w) = app.pending.pop().unwrap().kind else { panic!("missing search dialog") };
+            (w.v["from"].as_str().unwrap().to_string(), w.v["to"].as_str().unwrap().to_string())
+        };
+        assert_eq!(ids(Some(("c_st", "b_st"))), ("c_st".to_string(), "b_st".to_string()));
+        assert_ne!(ids(Some(("c_st", "gone"))).1, "gone", "исчезнувший ID не предлагается");
     }
 
     #[test]

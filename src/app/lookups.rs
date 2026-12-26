@@ -28,7 +28,6 @@ pub const EFFECTS: [&str; 143] = [
     "Summon05",
 ];
 
-pub fn norm(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase() }
 
 /// названия из GMST (в нижнем регистре id -> значение)
 #[derive(Default)]

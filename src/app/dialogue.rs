@@ -45,10 +45,13 @@ pub fn filter_text(f: &Value) -> String {
     let val = val_str(&f["value"]);
     match ty.as_str() {
         "Function" => format!("{} {op} {val}", pretty_fn(&w::gs(f, "/function"))),
-        "NotId" | "NotFaction" | "NotClass" | "NotRace" | "NotCell" | "NotLocal" => format!("{} = {}", ty_of(&ty), w::gs(f, "/id")),
+        "NotId" | "NotFaction" | "NotClass" | "NotRace" | "NotCell" | "NotLocal" => format!("{} {} {op} {val}", ty_of(&ty), w::gs(f, "/id")),
         _ => format!("{} {op} {val}", w::gs(f, "/id")),
     }
 }
+
+/// длина конца условия « = 0»: число в таблице видно и тогда, когда имя в столбец не влезло
+fn value_len(t: &str) -> usize { t.rmatch_indices(' ').nth(1).map_or(0, |(i, _)| t.len() - i) }
 
 pub struct InfoRow { pub id: String, pub text: String, pub disp: i64, pub spk: String, pub faction: String, pub cell: String, pub fv: [String; 6], pub mine: bool, pub deleted: bool }
 
@@ -126,6 +129,8 @@ pub struct DlState {
     pub hide: Vec<bool>,
     /// перейти к этой реплике (ID) после загрузки темы
     pub goto_info: Option<String>,
+    /// выделенные реплики (ID), если их больше одной; основная из них - info_sel
+    pub multi: HashSet<String>,
     pub goto_n: u8,
     /// окно развернуто на всю рабочую область: прежние положение и размер
     pub maxed: bool,
@@ -137,6 +142,23 @@ pub struct DlState {
     pub topic_goto: bool,
     /// переименование темы прямо в списке: (файл, запись, текст, кадр первый — поставить фокус)
     pub rename: Option<(usize, usize, String, bool)>,
+}
+
+/// щелчок по строке k с Ctrl (добавить или снять) или Shift (от основной реплики до k); возвращает строку, которая станет основной
+fn pick_infos(multi: &mut HashSet<String>, rows: &[InfoRow], vis: &[usize], cur: Option<usize>, k: usize, shift: bool) -> Option<usize> {
+    let at = |i: usize| vis.iter().position(|&x| x == i);
+    let Some((c, t)) = cur.and_then(at).zip(at(k)) else { multi.clear(); return Some(k) };
+    if shift {
+        *multi = vis[c.min(t)..=c.max(t)].iter().map(|&i| rows[i].id.clone()).collect();
+        if multi.len() < 2 { multi.clear(); }
+        return None;
+    }
+    if multi.is_empty() { multi.insert(rows[vis[c]].id.clone()); }
+    if !multi.remove(&rows[k].id) { multi.insert(rows[k].id.clone()); return Some(k); }
+    // снята основная реплика: её место занимает другая выделенная
+    let rest = vis.iter().copied().find(|&i| multi.contains(&rows[i].id));
+    if multi.len() < 2 { multi.clear(); return rest; }
+    if c == t { rest } else { None }
 }
 
 /// убрать у реплики все условия говорящего: ID, раса, пол, класс, фракция, ранг, ячейка, фракция и ранг игрока, Disp, функции и переменные
@@ -151,7 +173,7 @@ fn blank_speaker(v: &mut Value) {
     }
 }
 
-fn raw_subs<'a>(raw: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
+pub(super) fn raw_subs<'a>(raw: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
     let mut out = vec![];
     let mut q = 16;
     while q + 8 <= raw.len() {
@@ -163,7 +185,7 @@ fn raw_subs<'a>(raw: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
     out
 }
 
-fn dec(enc: &'static encoding_rs::Encoding, b: &[u8]) -> String {
+pub(super) fn dec(enc: &'static encoding_rs::Encoding, b: &[u8]) -> String {
     let b = match b.iter().position(|&c| c == 0) { Some(p) => &b[..p], None => b };
     enc.decode_without_bom_handling(b).0.to_string()
 }
@@ -374,6 +396,8 @@ impl App {
     }
 
     pub fn load_topic(&mut self, file: usize, rec: usize) {
+        let id = |x: &App, t: Option<(usize, usize)>| t.and_then(|(f, r)| x.files.get(f).and_then(|f| f.recs.get(r)).map(|r| r.id.clone()));
+        if id(self, self.topic) != id(self, Some((file, rec))) { self.dl.multi.clear(); }
         self.topic = Some((file, rec));
         self.info_sel = None;
         self.dl.rows_key = (None, 0);
@@ -556,8 +580,6 @@ impl App {
         self.dl.rows_key = (None, 0);
     }
 
-    /// пустая реплика после выбранной (в активном файле), выбирается в этом же окне
-    pub fn new_info_after(&mut self, i: usize) { self.info_insert(i, false, 0); }
 
     /// новая реплика: `before` — выше строки i, иначе ниже; `mode`: 0 — пустая (как New в TES CS), 1 — с условиями говорящего строки i, 2 — копия строки i целиком
     pub fn info_insert(&mut self, i: usize, before: bool, mode: u8) {
@@ -582,6 +604,7 @@ impl App {
         nv["id"] = nid.clone().into();
         nv[k_other] = sel_id.clone().into();
         nv[k_this] = old_nb.clone().into();
+        self.as_topic(&mut nv);
         if !copy {
             nv["text"] = "".into();
             nv["flags"] = "".into();
@@ -612,6 +635,11 @@ impl App {
         self.log(match mode { 2 => if ru { "Реплика скопирована" } else { "Response copied" }, 1 => if ru { "Добавлена реплика с условиями выбранной строки" } else { "Response with the row's conditions added" }, _ => if ru { "Добавлена пустая реплика" } else { "Empty response added" } });
     }
 
+    /// тип реплики — как у открытой темы: образец мог быть из журнала
+    fn as_topic(&self, v: &mut Value) {
+        if let Some((f, r)) = self.topic { v["data"]["dialogue_type"] = TABS[dial_type(self.files[f].raw(r)).min(4)].into(); }
+    }
+
     /// первая реплика в теме без реплик: шаблон — любая реплика из загруженных файлов
     pub fn new_info_in_empty_topic(&mut self) {
         let Some(a) = self.active_or_new() else { self.log((if super::i18n::is_ru() { "Нет загруженных файлов" } else { "No files loaded" })); return };
@@ -625,6 +653,7 @@ impl App {
         for k in ["prev_id", "next_id", "text", "flags", "script_text", "sound_path"] { nv[k] = "".into(); }
         if let Some(o) = nv.as_object_mut() { o.remove("quest_state"); }
         blank_speaker(&mut nv);
+        self.as_topic(&mut nv);
         let anchor = self.info_anchor(a);
         let Ok(n) = self.files[a].insert_new(anchor, nv) else { self.log((if super::i18n::is_ru() { "Ошибка создания реплики" } else { "Failed to create the response" })); return };
         self.undo.push(Undo { grp: self.undo_group, file: a, rec: n, snap: { let mut s = self.files[a].snap(n); s.hidden = true; s } });
@@ -657,6 +686,24 @@ impl App {
             }
         }
         self.dl.shared = out;
+    }
+
+    /// есть ли файл звука реплики и подсказка к кнопке; диск проверяется не чаще раза в две секунды
+    fn dl_sound_state(&mut self, ctx: &egui::Context, sound: &str) -> (bool, String) {
+        let id = egui::Id::new("dl_sound_state");
+        let now = ctx.input(|i| i.time);
+        if let Some((path, at, found, hint)) = ctx.data(|d| d.get_temp::<(String, f64, bool, String)>(id)) {
+            if path == sound && now - at < 2.0 { return (found, hint); }
+        }
+        let found = super::pluginchecks::sound_exists(&mut self.assets, sound);
+        let mut hint = format!("Sound\\{sound}");
+        if !found {
+            hint = format!("{hint}\n{}", tl("Missing sound file"));
+            let alt = sound.rsplit_once('.').map(|(stem, _)| format!("{stem}.mp3")).filter(|alt| !alt.eq_ignore_ascii_case(sound));
+            if let Some(alt) = alt { if super::pluginchecks::sound_exists(&mut self.assets, &alt) { hint = format!("{hint}\n{} {alt}", tl("OpenMW playback fallback:")); } }
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (sound.to_string(), now, found, hint.clone())));
+        (found, hint)
     }
 
     fn dl_errors(&mut self) {
@@ -818,7 +865,7 @@ impl App {
             let rh = (l.sz_font() * 1.55).round();
             let off_id = egui::Id::new(("dl_topic_off", self.dl_uid));
             let mut sa = egui::ScrollArea::vertical().id_salt("dl_topics_sa").auto_shrink([false, false]);
-            if super::grid::list_active(ui, topic_list_id, rc) && ren.is_none() {
+            if super::grid::list_active(ui, topic_list_id, rc) && ren.is_none() && self.dl.new_topic.is_none() {
                 {
                     let target = super::grid::prefix_target(ui, topic_list_id, topics.len(), |i| {
                         let (f, r) = topics[i];
@@ -916,6 +963,7 @@ impl App {
         let mut row_cond: Option<usize> = None;
         let mut row_copy: Option<usize> = None;
         let mut row_del: Option<usize> = None;
+        let mut row_swap: Option<usize> = None;
         let mut row_revert = None;
         let mut new_end = false;
         if self.dl.only_mod
@@ -948,6 +996,13 @@ impl App {
                 && (!hide.get(i).copied().unwrap_or(false) || Some(i) == selr)
         }).collect();
         self.dl.hide = hide;
+        // выделение нескольких реплик держится только на видимых строках
+        let mut multi = std::mem::take(&mut self.dl.multi);
+        if !multi.is_empty() {
+            let shown: HashSet<&String> = fvis.iter().map(|&i| &rows[i].id).collect();
+            multi.retain(|id| shown.contains(id));
+            if multi.len() < 2 { multi.clear(); }
+        }
         // переход к реплике (из поиска по тексту, Use Report): прокрутить таблицу к ней
         // прокрутка повторяется несколько кадров: у только что открытого окна таблица еще не знает своего размера
         if self.dl.goto_n > 0 { self.dl.goto_n -= 1; ui.ctx().request_repaint(); }
@@ -967,17 +1022,21 @@ impl App {
             let rowof = |i: usize| -> &InfoRow { if Some(i) == selr { live.as_ref().unwrap_or(&rows[i]) } else { &rows[i] } };
             let vis = &fvis;
             let o = super::grid::grid(ui, gid, rc.size(), &hs, &defs, vis.len(), (l.sz_font() * 1.6).round(), (l.sz_font() * 1.55).round(), None,
-                &|i| Some(vis[i]) == selr,
+                &|i| if multi.is_empty() { Some(vis[i]) == selr } else { multi.contains(&rows[vis[i]].id) },
                 &mut |i, c| {
                     let i = vis[i];
                     let rr = rowof(i);
                     let t = match c { 0 => format!("{}{}", if rr.mine { "* " } else { "" }, rr.text), 1 => rr.id.clone(), 2 => if rr.disp != 0 { rr.disp.to_string() } else { String::new() }, 3 => rr.spk.clone(), 4 => rr.faction.clone(), 5 => rr.cell.clone(), n => rr.fv[n - 6].clone() };
-                    let mut g = super::grid::GCell::new(t); g.strike = rr.deleted; if let Some(&(tf, tr)) = self.topic_infos.get(i) { g.bg = Self::hl_color(self.hl_kind(tf, tr), dark_now); } g
+                    let mut g = super::grid::GCell::new(t); if c >= 6 { g.tail = value_len(&g.text); } g.strike = rr.deleted; if let Some(&(tf, tr)) = self.topic_infos.get(i) { g.bg = Self::hl_color(self.hl_kind(tf, tr), dark_now); } g
                 },
                 &mut |ui, i| {
                     let on_row = i < vis.len();
                     let i = if on_row { vis[i] } else { n_infos };
-                    if on_row { row_click = Some(i); }
+                    let many = on_row && multi.contains(&rows[i].id);
+                    if on_row && !many { row_click = Some(i); }
+                    if self.dl.tab != 4 && ui.add_enabled(on_row, egui::Button::new(super::rescleanup::tr("Заменить ID", "Replace ID"))).clicked() { row_swap = Some(i); ui.close_menu(); }
+                    // остальные пункты работают с одной репликой
+                    if many { return; }
                     // на пустом месте активна только New (новая реплика внизу), на строке все три
                     if ui.add_enabled(on_row || has_topic, egui::Button::new(tl("New"))).clicked() { if on_row { row_new = Some(i); } else { new_end = true; } ui.close_menu(); }
                     if ui.add_enabled(on_row, egui::Button::new(tl("New with this row's conditions"))).clicked() { row_cond = Some(i); ui.close_menu(); }
@@ -989,9 +1048,22 @@ impl App {
                     }
                     if ui.add_enabled(on_row, egui::Button::new(tl("Delete"))).clicked() { row_del = Some(i); ui.close_menu(); }
                 });
-            if let Some(i) = o.click { row_click = Some(fvis[i]); }
+            if let Some(i) = o.click {
+                let k = fvis[i];
+                let (md, right) = ui.input(|i| (i.modifiers, i.pointer.button_clicked(egui::PointerButton::Secondary)));
+                let plain = o.key || !(md.command || md.shift);
+                if right { if !multi.contains(&rows[k].id) { multi.clear(); row_click = Some(k); } }
+                else if plain { multi.clear(); row_click = Some(k); }
+                else { row_click = pick_infos(&mut multi, &rows, &fvis, selr, k, md.shift); }
+            }
         });
+        if self.dl.infos_focus && ui.memory(|m| m.focused().is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) && fvis.len() > 1 {
+            multi = fvis.iter().map(|&i| rows[i].id.clone()).collect();
+            if !selr.is_some_and(|i| fvis.contains(&i)) { row_click = Some(fvis[0]); }
+        }
+        self.dl.multi = multi;
         self.dl.rows = rows;
+        if let Some(i) = row_swap { self.open_info_swap(i); }
         if let Some((f, r)) = row_revert {
             if self.dl_flush() {
                 if let Some(i) = self.topic_infos.iter().position(|&loc| loc == (f, r)) {
@@ -1011,6 +1083,7 @@ impl App {
                 let ok = &fvis;
                 let pos = ok.iter().position(|&i| Some(i) == cur);
                 let t = match pos { Some(p) => { let q = if up { p.saturating_sub(1) } else { (p + 1).min(ok.len() - 1) }; ok[q] } None => if up { *ok.last().unwrap() } else { ok[0] } };
+                self.dl.multi.clear();
                 if Some(t) != cur { self.dl_select(t); ui.ctx().request_repaint(); let gp = ok.iter().position(|&i| i == t).unwrap_or(t); ui.ctx().data_mut(|d| d.insert_temp(gid.with("goto"), gp)); }
             } else if up || dn {
                 // выбрана тема: стрелки переключают темы
@@ -1018,7 +1091,7 @@ impl App {
                 let t = match cur { Some(c) => if up { c.checked_sub(1) } else if c + 1 < topics.len() { Some(c + 1) } else { None }, None => if topics.is_empty() { None } else { Some(0) } };
                 if let Some(t) = t { let (f, r) = topics[t]; if !self.dl_flush() { return false; } self.load_topic(f, r); self.dl.topic_goto = true; ui.ctx().request_repaint(); }
             }
-            if (lf || rt) && self.dl.tab != 4 && self.info_sel.is_some_and(|i| fvis.contains(&i)) { self.dl_move_info(lf); ui.ctx().request_repaint(); }
+            if (lf || rt) && self.dl.multi.is_empty() && self.dl.tab != 4 && self.info_sel.is_some_and(|i| fvis.contains(&i)) { self.dl_move_info(lf); ui.ctx().request_repaint(); }
         }
         if let Some(i) = row_new { if !self.dl_flush() { return false; } self.info_insert(i, true, 0); }
         if let Some(i) = row_cond { if !self.dl_flush() { return false; } self.info_insert(i, true, 1); }
@@ -1026,7 +1099,8 @@ impl App {
         if new_end { if !self.dl_flush() { return false; } if n_infos == 0 { self.new_info_in_empty_topic(); } else { self.info_insert(n_infos - 1, false, 0); } }
         // Del на клавиатуре удаляет выбранную реплику (если не идёт ввод текста)
         if self.dl.infos_focus && self.info_sel.is_some_and(|i| fvis.contains(&i)) && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Delete)) {
-            if let Some(&(f, r)) = self.info_sel.and_then(|i| self.topic_infos.get(i)) { self.confirm_delete = Some((f, r)); }
+            if !self.dl.multi.is_empty() { self.log(super::rescleanup::tr("Выделено несколько реплик, удалять можно по одной", "Several responses are selected, they can be deleted one at a time")); }
+            else if let Some(&(f, r)) = self.info_sel.and_then(|i| self.topic_infos.get(i)) { self.confirm_delete = Some((f, r)); }
         }
         if let Some(i) = row_del { if let Some(&(f, r)) = self.topic_infos.get(i) { self.confirm_delete = Some((f, r)); } }
 
@@ -1065,7 +1139,15 @@ impl App {
         if l.btn(ui, 1750.0, 1135.0, 232.0, 37.0, tl("HyperLinks: Topic"), self.topic.is_some() && !journal) { act = 'a'; }
         if l.btn(ui, 1750.0, 1178.0, 232.0, 37.0, tl("HyperLinks: Plugin"), self.active.is_some() && self.hl_job.is_none()) { act = 'g'; }
         if l.btn(ui, 1750.0, 1221.0, 232.0, 37.0, tl("Error Check Results"), have) { act = 'e'; }
-        if l.btn(ui, 1750.0, 1264.0, 232.0, 37.0, tl("Sound Filename"), have && !journal) { act = 'f'; }
+        // как в TES CS: привязанный звук виден на самой кнопке, общая надпись только у реплики без звука
+        let sound = self.dl.work.as_ref().filter(|_| have && !journal).map(|k| w::gs(&k.v, "/sound_path")).unwrap_or_default();
+        if sound.trim().is_empty() {
+            if l.btn(ui, 1750.0, 1264.0, 232.0, 37.0, tl("Sound Filename"), have && !journal) { act = 'f'; }
+        } else {
+            let (found, hint) = self.dl_sound_state(ui.ctx(), &sound);
+            let color = (!found).then(|| ui.visuals().error_fg_color);
+            if l.btn_path(ui, 1750.0, 1264.0, 232.0, 37.0, &sound, true, color, Some(&hint)) { act = 'f'; }
+        }
         if l.btn(ui, 1750.0, 1325.0, 232.0, 35.0, tl("OK"), true) { act = 'o'; }
 
         // --- Speaker Condition ---
@@ -1407,10 +1489,13 @@ impl App {
         let mut keep = true;
         let mut create = false;
         egui::Window::new(tl("New Topic")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.add(TextEdit::singleline(&mut name).desired_width(260.0));
+            let r = ui.add(TextEdit::singleline(&mut name).desired_width(260.0));
+            // печатать можно сразу; Enter и Esc работают как OK и Cancel
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
             ui.horizontal(|ui| {
-                if w::mbtn(ui, tl("OK")).clicked() { create = true; keep = false; }
-                if w::mbtn(ui, tl("Cancel")).clicked() { keep = false; }
+                if w::mbtn(ui, tl("OK")).clicked() || (enter && r.lost_focus() && !name.trim().is_empty()) { create = true; keep = false; }
+                if w::mbtn(ui, tl("Cancel")).clicked() || esc { keep = false; }
             });
         });
         if create && !name.trim().is_empty() {

@@ -353,7 +353,6 @@ fn row_for(cx: &Cx, tag: &str, j: &Value, raw: &[u8], gmst_idx: usize) -> Option
     })
 }
 
-fn is_interior(j: &Value) -> bool { cell_flag(j, "IS_INTERIOR") }
 
 /// выгрузка одного файла TES CS. only_new: только записи активного плагина (new_*.txt), иначе итог по всем загруженным
 pub struct GenRow { pub tg: &'static str, pub fi: usize, pub ri: usize, pub row: String }

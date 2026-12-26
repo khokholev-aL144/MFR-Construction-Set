@@ -30,7 +30,6 @@ pub fn with_flag(s: &str, f: &str, on: bool) -> String {
 
 pub const RED: Color32 = Color32::from_rgb(200, 40, 30);
 
-pub fn lbl(ui: &mut Ui, t: &str) { ui.label(t); }
 
 /// кнопка с выпуклой 2-пиксельной фаской как в оригинальных окнах
 pub fn button(ui: &mut Ui, label: &str) -> egui::Response { button_sz(ui, None, true, label) }
@@ -358,14 +357,15 @@ pub fn id_popup(ui: &mut Ui, pid: egui::Id, anchor: &egui::Response, s: &mut Str
         egui::popup_below_widget(ui, pid, anchor, PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(w.max(240.0));
             let fid = pid.with("f");
-            let mut flt: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
+            // список открыт заново: прошлый фильтр сброшен, ввод сразу идёт в поле фильтра, а не в окна под списком
+            let first = first_open(ui, pid);
+            let mut flt: String = if first { String::new() } else { ui.data(|d| d.get_temp(fid)).unwrap_or_default() };
             let r = ui.add(TextEdit::singleline(&mut flt).hint_text((if super::i18n::is_ru() { "фильтр" } else { "filter" })).desired_width(f32::INFINITY));
-            if !r.has_focus() && flt.is_empty() { r.request_focus(); }
+            if first || !r.has_focus() && flt.is_empty() { r.request_focus(); }
             let l = flt.to_lowercase();
             let shown: Vec<&String> = opts.iter().filter(|o| l.is_empty() || o.to_lowercase().contains(&l)).collect();
             ui.data_mut(|d| d.insert_temp(fid, flt));
             let mut pick: Option<String> = None;
-            let first = first_open(ui, pid);
             let mut sa = egui::ScrollArea::vertical().max_height(300.0);
             if first && !s.is_empty() {
                 if let Some(ix) = shown.iter().position(|o| **o == *s) { sa = sa.vertical_scroll_offset(((ix + allow_empty as usize) as f32 * 18.0 - 120.0).max(0.0)); }
@@ -401,16 +401,6 @@ pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     r.inner
 }
 
-/// пара кнопок Save / Cancel внизу диалога: (save, cancel)
-pub fn save_cancel(ui: &mut Ui, save_label: &str) -> (bool, bool) {
-    let mut s = false;
-    let mut c = false;
-    ui.horizontal(|ui| {
-        if ui.add_sized([80.0, 24.0], egui::Button::new(save_label)).clicked() { s = true; }
-        if ui.add_sized([80.0, 24.0], egui::Button::new(tl("Cancel"))).clicked() { c = true; }
-    });
-    (s, c)
-}
 
 /// масштабирует шрифты и отступы формы целиком (форма без привязки к сетке CS уменьшается и растёт вместе с окном)
 pub fn scale_ui(ui: &mut Ui, k: f32) {

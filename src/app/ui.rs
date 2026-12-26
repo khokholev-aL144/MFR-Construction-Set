@@ -293,7 +293,12 @@ impl Settings {
 /// диалог записи объекта (как в CS)
 pub struct RecEd { pub file: usize, pub rec: usize, pub tag: [u8; 4], pub value: Value, pub orig: Value, pub is_new: bool, pub err: String, pub sub: usize, pub rd: Option<Box<super::refform::RefEd>> }
 
+/// признак в RecEd.sub: запись пришла из окна-списка, а не из формы
+pub const RENAME_LIST: usize = usize::MAX;
+
 pub enum Kind {
+    IdRename(Box<super::idrename::RenameWin>),
+    InfoSwap(Box<super::infoswap::InfoSwap>),
     Rec(RecEd),
     CellI, CellE,
     Dialogue,
@@ -334,6 +339,7 @@ pub enum Kind {
     RefSync(super::convwin::RsWin),
     ResourceLayout(Box<super::reslayout::LayoutWin>),
     ResourceCleanup(Box<super::rescleanup::CleanupWin>),
+    PackZip(Box<super::packzip::PackWin>),
     UnusedRecords(Box<super::unusedrecs::UnusedWin>),
     InteriorGen(Box<super::intgen::GenWin>),
     DeletedRefs(Box<super::delrefs::DelWin>),
@@ -485,6 +491,8 @@ pub struct App {
     pub tabs: Vec<TabDef>,
     pub cur_tab: usize,
     pub(super) sr_options: [bool; 5],
+    /// ID прошлой замены: окно открывается с ними снова
+    pub(super) sr_last: Option<(String, String)>,
     /// Search & Replace: подключать к активному плагину мастера найденных объектов, которых в нём нет
     pub(super) sr_add_masters: bool,
     pub(super) resource_epoch: u64,
@@ -586,6 +594,8 @@ pub struct App {
     pub quit_dialog: bool,
     pub move_warn: bool,
     pub cv_touched: std::collections::HashSet<(String, u32)>,
+    /// смена ID подтверждена в окне: выполняется после кадра
+    pub rename_go: Option<bool>,
     pub load_ask: Option<(Vec<String>, Option<String>)>,
     pub find: Option<super::findobj::FindSt>,
     pub allow_close: bool,
@@ -613,20 +623,19 @@ fn data_dir() -> std::path::PathBuf {
     exe_dir().join("Data Files")
 }
 
-fn fmt_size(n: u64) -> String { if n > 1 << 20 { (if super::i18n::is_ru() { format!("{:.1} МБ", n as f64 / 1048576.0) } else { format!("{:.1} MB", n as f64 / 1048576.0) }) } else { (if super::i18n::is_ru() { format!("{} КБ", n / 1024) } else { format!("{} KB", n / 1024) }) } }
 
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> App {
         let st = Settings::load();
         let mut app = App {
-            st, files: vec![], active: None, win: HashMap::new(), override_base: HashMap::new(), dup_keys: Default::default(), flt_re: None, by_type: BTreeMap::new(), tabs: columns::tabs(), cur_tab: 0, sr_options: [true, false, false, false, false], sr_add_masters: true, resource_epoch: 0, sort: HashMap::new(), rows: HashMap::new(),
+            st, files: vec![], active: None, win: HashMap::new(), override_base: HashMap::new(), dup_keys: Default::default(), flt_re: None, by_type: BTreeMap::new(), tabs: columns::tabs(), cur_tab: 0, sr_last: None, sr_options: [true, false, false, false, false], sr_add_masters: true, resource_epoch: 0, sort: HashMap::new(), rows: HashMap::new(),
             icons: Default::default(), win_rects: [None; 3], at_list: vec![], new_plugin: false, layout_gen: 0, assets: super::assets::Assets::new(exe_dir()), hover: None, kb_prev: None, dnd: None, tiles: Default::default(), palette_items: vec![], palette_target: None, dnd_more: vec![], r3_drop: None, render_scr: None, msel: ([0; 4], HashSet::new()), obj_range_anchor: None, obj_bulk: false, drops: vec![], hp_key: None, hp_since: std::time::Instant::now(), hp_mesh: None, hp_yaw: 0, hp_tex: HashMap::new(), r3: Default::default(), names: Names::default(), mgef_cost: HashMap::new(), counts: HashMap::new(), cell_counts: HashMap::new(), ranks: HashMap::new(), idcache: HashMap::new(), typecache: None, ac: Default::default(), own_tick: 0, menu_open: false, mpath: vec![], tip_since: None, manchor: vec![], mrects: vec![], msize: HashMap::new(), mbar: egui::Rect::NOTHING, mkeys: [false; 2], menu_holes: vec![], bodycache: HashMap::new(), sel: None, filter: String::new(), only_mod: false,
             dlgs: vec![], pending: vec![], next_uid: 1, undo: vec![], undo_group: 0, undo_trimmed: 0, undo_next: 1, redo: vec![], vocab: HashMap::new(), vocab_done: Default::default(), status: (if super::i18n::is_ru() { "Готово. File → Data Files…" } else { "Ready. File → Data Files…" }).into(), log: vec![],
             data: None, data_active: None, cell: None, cell_e: None, cell_filter: String::new(), cv_filter: String::new(), cv_sel: None, cv_objs: vec![], cv_osel: None, cv_goto: false, clip_req: None, cv_focus: 0, dup_warn: String::new(), add_menu: None, rpress: None, cv_sort: None, cv_osort: None, cv_for: None, topic: None, topic_infos: vec![], info_sel: None,
             search_text: String::new(), search_case: false, search_active_only: false, hits: vec![], repl_text: String::new(),
             cmp_file: None, cmp_rows: vec![], cmp_sel: None, cmp_lines: vec![], max_ref: 0, max_ref_floor: 0, new_refs: 0, show_merge: false, mj_show: false, repl_job: None, hl_job: None, defer_rebuild: false, rebuild_pending: false, rp: None, mj_title: String::new(), merge_in: vec![], merge_out: String::new(),
-            merge_busy: Default::default(), confirm_delete: None, move_req: None, find: None, load_ask: None, move_warn: false, cv_touched: Default::default(), show_about: false, want_open: None, ai_apply: vec![], show_launch: false, show_hist: false, launch_msg: String::new(), quit_dialog: false, allow_close: false, names_dirty: true, gen: 0, last_title: String::new(), cv_rows: vec![], cv_gen: 0, cv_refcache: HashMap::new(), cv_split: 0.5, cv_only_mod: false, dl: Default::default(), dl_views: HashMap::new(), dl_uid: 0, script_req: None, raise_req: vec![], sound_req: None, check_job: None,
+            merge_busy: Default::default(), confirm_delete: None, move_req: None, find: None, load_ask: None, move_warn: false, cv_touched: Default::default(), rename_go: None, show_about: false, want_open: None, ai_apply: vec![], show_launch: false, show_hist: false, launch_msg: String::new(), quit_dialog: false, allow_close: false, names_dirty: true, gen: 0, last_title: String::new(), cv_rows: vec![], cv_gen: 0, cv_refcache: HashMap::new(), cv_split: 0.5, cv_only_mod: false, dl: Default::default(), dl_views: HashMap::new(), dl_uid: 0, script_req: None, raise_req: vec![], sound_req: None, check_job: None,
         };
         app.cur_tab = app.st.tab.min(app.tabs.len() - 1);
         // The native integration must use this zoom when constructing its first RawInput.
@@ -742,6 +751,7 @@ impl App {
         let mut files = vec![];
         let mut all: Vec<String> = paths;
         if let Some(a) = &active { all.push(a.clone()); }
+        if all.is_empty() { return; }
         for p in &all {
             match PluginFile::open(p, enc.as_deref()) {
                 Ok(f) => files.push(f),
@@ -902,31 +912,37 @@ impl App {
         }
     }
 
-    pub fn do_save(&mut self, as_path: Option<String>) -> bool {
+    /// переносит незаконченные правки окон в активный плагин перед записью; None — сохранять сейчас нельзя (причина в журнале)
+    pub(super) fn settle_edits(&mut self) -> Option<usize> {
         // правка реплики живёт в рабочей копии до смены строки: без этого она не попадала в файл
         let mut flushed = true;
         self.dl_each(|app| if app.dl.work.as_ref().map_or(false, |w| w.dirty) {
             if app.dl_flush() { app.dl_reload_work(); } else { flushed = false; }
         });
-        if !flushed { return false; }
-        let Some(a) = self.active else { self.log((if super::i18n::is_ru() { "Нет активного файла: открой через меню Файл, Данные…" } else { "No active file: open one via File → Data Files…" })); return false };
+        if !flushed { return None; }
+        let Some(a) = self.active else { self.log((if super::i18n::is_ru() { "Нет активного файла: открой через меню Файл, Данные…" } else { "No active file: open one via File → Data Files…" })); return None };
         // номера объектов выше 0x3FFFFF игра и MWSE не принимают: файл не сохраняется, ничего не перенумеровывается молча
         let over = self.refs_over_limit(a);
-        if over > 0 { self.log(if super::i18n::is_ru() { format!("ОШИБКА: у {over} объектов номер больше предела {REF_LIMIT}. Файл не сохранен.") } else { format!("ERROR: {over} objects have a number above the limit {REF_LIMIT}. The file was not saved.") }); return false; }
-        let mut as_path = as_path;
-        if self.new_plugin && as_path.is_none() {
-            // новый плагин без имени: спрашиваем, куда сохранить
-            let dlg = rfd::FileDialog::new().set_title("Save plugin").set_directory(self.plugin_output_dir()).set_file_name("MyPlugin.esp").add_filter("Morrowind", &["esp", "esm"]);
-            match dlg.save_file() { Some(p) => as_path = Some(p.to_string_lossy().to_string()), None => return false }
-        }
+        if over > 0 { self.log(if super::i18n::is_ru() { format!("ОШИБКА: у {over} объектов номер больше предела {REF_LIMIT}. Файл не сохранен.") } else { format!("ERROR: {over} objects have a number above the limit {REF_LIMIT}. The file was not saved.") }); return None; }
         // идущая пакетная замена или расстановка ссылок держит номера записей: сохранять посреди неё нельзя
-        if self.repl_job.is_some() || self.hl_job.is_some() { self.log(if super::i18n::is_ru() { "Сначала дождись окончания замены/расстановки ссылок" } else { "Wait for the replace/hyperlink job to finish first" }); return false; }
+        if self.repl_job.is_some() || self.hl_job.is_some() { self.log(if super::i18n::is_ru() { "Сначала дождись окончания замены/расстановки ссылок" } else { "Wait for the replace/hyperlink job to finish first" }); return None; }
         // несохранённые правки ландшафта и путевой сетки пишем в плагин до сохранения, иначе после перечитывания файла они ушли бы не в те записи
         if self.r3.land_edit && !self.r3.land_dirty.is_empty() { self.land_stop(true); self.r3.land_edit = true; }
         if !self.r3.pg_dirty.is_empty() && self.r3.pg_drag.is_none() { let d = std::mem::take(&mut self.r3.pg_dirty); self.pg_commit(d); }
         if !self.r3.land_dirty.is_empty() || !self.r3.pg_dirty.is_empty() || self.r3.pg_drag.is_some() {
             self.log(if super::i18n::is_ru() { "Файл не сохранён: заверши правку сетки/ландшафта и исправь ошибки записи" } else { "File not saved: finish editing the grid/landscape and resolve write errors" });
-            return false;
+            return None;
+        }
+        Some(a)
+    }
+
+    pub fn do_save(&mut self, as_path: Option<String>) -> bool {
+        let Some(a) = self.settle_edits() else { return false };
+        let mut as_path = as_path;
+        if self.new_plugin && as_path.is_none() {
+            // новый плагин без имени: спрашиваем, куда сохранить
+            let dlg = rfd::FileDialog::new().set_title("Save plugin").set_directory(self.plugin_output_dir()).set_file_name("MyPlugin.esp").add_filter("Morrowind", &["esp", "esm"]);
+            match dlg.save_file() { Some(p) => as_path = Some(p.to_string_lossy().to_string()), None => return false }
         }
         let was_new = self.new_plugin;
         let path = as_path.unwrap_or_else(|| self.files[a].path.clone());
@@ -1302,7 +1318,14 @@ impl App {
     pub fn delete_rec(&mut self, file: usize, rec: usize) {
         let Some(a) = self.active_or_new() else { return };
         let Ok(mut v) = self.files[file].record_json(rec) else { return };
-        if file == a && self.files[a].recs[rec].state == State::New {
+        let new = file == a && self.files[a].recs[rec].state == State::New;
+        if new && &self.files[a].recs[rec].tag == b"DIAL" {
+            // без заголовка темы её реплики достались бы соседней теме: новая тема уходит вместе с ними,
+            // а у копии темы мастера заголовок остаётся и получает метку удаления
+            let id = &self.files[a].recs[rec].id;
+            let in_master = self.files[..a].iter().any(|f| f.recs.iter().any(|r| &r.tag == b"DIAL" && !r.hidden && &r.id == id));
+            if !in_master { self.hard_delete_rec(a, rec); return; }
+        } else if new {
             let grp = self.new_undo_group();
             let prev = std::mem::replace(&mut self.undo_group, grp);
             self.info_unlink(a, rec);
@@ -1387,6 +1410,9 @@ impl App {
                         }
                         let fix: Vec<usize> = fix.into_iter().chain(refix.into_iter()).collect();
                         let sel: Vec<usize> = sel.iter().copied().filter(|r| !fix.contains(r)).collect();
+                        // тема, часть реплик которой остаётся, тоже остаётся
+                        let cut: HashSet<usize> = sel.iter().copied().collect();
+                        let sel: Vec<usize> = sel.into_iter().filter(|&r| &self.files[a].recs[r].tag != b"DIAL" || self.dial_children(a, r).iter().all(|i| cut.contains(i))).collect();
                         for &r in &sel { self.push_undo(a, r); self.files[a].recs[r].hidden = true; }
                         self.rebuild(); self.close_rec_dlgs(); self.dl_refresh_all(); self.cell = None; self.cell_e = None;
                         c.msg = format!("{}: {}, {}: {}", tl("Removed"), sel.len(), tl("Fixed"), fix.len());
@@ -2202,6 +2228,8 @@ impl App {
     pub fn open_editor(&mut self, file: usize, rec: usize) {
         // у скриптов, реплик и тем своих форм нет: они открываются в редакторе скриптов и в окне Dialogue
         if matches!(&self.files[file].recs[rec].tag, b"SCPT" | b"INFO" | b"DIAL") { self.open_any(file, rec); return; }
+        // звуки, расы, классы, фракции правятся в окне со списком: оно откроется на этой записи
+        if super::lists::LK::of(&self.files[file].recs[rec].tag).is_some() { self.sound_req = Some((file, rec)); return; }
         for d in self.dlgs.iter_mut().chain(self.pending.iter_mut()) {
             if let Kind::Rec(e) = &d.kind { if e.rd.is_none() && e.file == file && e.rec == rec { d.open = true; return; } }
         }
@@ -2273,73 +2301,45 @@ impl App {
         e.err.clear();
         let key = (String::from_utf8_lossy(&tag).to_string(), id.to_lowercase());
         let orig_id = w::gs(&e.orig, "/id");
-        let mut as_new = e.is_new || !orig_id.eq_ignore_ascii_case(&id);
+        let as_new = e.is_new || !orig_id.eq_ignore_ascii_case(&id);
         // как в TES CS: при смене ID спрашиваем, создать копию с новым ID или переименовать объект без копии
-        let mut rename = false;
         if as_new && !e.is_new && !matches!(&tag, b"CELL" | b"INFO" | b"DIAL" | b"LAND" | b"PGRD" | b"TES3") && !self.win.contains_key(&key) && self.dup_other_type(&id, &tag).is_none() {
             let ru = super::i18n::is_ru();
             let ans = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Info)
                 .set_title(if ru { "Создать новый объект?" } else { "Create New Object?" })
-                .set_description(if ru { format!("Старый ID: {orig_id}\nНовый ID: {id}\nТы изменил ID объекта.\n\nСоздать новый объект?\nДа: создать копию с новым ID, старый объект остаётся.\nНет: изменить ID самого объекта, ссылки на него в плагине обновятся.") } else { format!("Old ID: {orig_id}\nNew ID: {id}\nYou have changed the object ID.\n\nCreate a new object?\nYes: create a copy with the new ID, the old object stays.\nNo: change the ID of the object itself, its references in the plugin are updated.") })
+                .set_description(if ru { format!("Старый ID: {orig_id}\nНовый ID: {id}\nТы изменил ID объекта.\n\nСоздать новый объект?\nДа: создать копию с новым ID, старый объект остаётся.\nНет: изменить ID самого объекта везде, где он используется.") } else { format!("Old ID: {orig_id}\nNew ID: {id}\nYou have changed the object ID.\n\nCreate a new object?\nYes: create a copy with the new ID, the old object stays.\nNo: change the ID of the object itself everywhere it is used.") })
                 .set_buttons(rfd::MessageButtons::YesNo).show();
-            if matches!(ans, rfd::MessageDialogResult::No) { rename = true; as_new = Some(e.file) != self.active; }
+            if matches!(ans, rfd::MessageDialogResult::No) {
+                let from = if e.sub == RENAME_LIST { super::idrename::RenameFrom::List } else { super::idrename::RenameFrom::Form };
+                return match self.ask_rename(tag, e.file, e.rec, &orig_id, e.value.clone(), from) {
+                    Ok(true) => {
+                        if let Some((f, r)) = self.sel { e.file = f; e.rec = r; if let Ok(v) = self.files[f].record_json(r) { e.orig = v.clone(); e.value = v; } }
+                        true
+                    }
+                    Ok(false) => { e.err = super::idrename::wait_text().into(); false }
+                    Err(x) => { e.err = x; false }
+                };
+            }
         }
         if as_new {
             if self.win.contains_key(&key) { e.err = (if super::i18n::is_ru() { format!("Объект «{id}» уже существует.") } else { format!("Object «{id}» already exists.") }); return false; }
             if let Some(m) = self.dup_other_type(&id, &tag) { e.err = m; return false; }
             let mut v = e.value.clone();
             v["flags"] = Value::String(String::new());
-            if rename { self.undo_group = self.new_undo_group(); }
             let ins = self.insert_value(tag, v);
             match ins {
                 Ok((f, r)) => { e.file = f; e.rec = r; e.is_new = false; self.sel = Some((f, r)); self.status = (if super::i18n::is_ru() { format!("Создан объект «{id}»") } else { format!("Object «{id}» created") }); }
                 Err(x) => { e.err = x; return false; }
             }
         } else {
-            if rename { self.undo_group = self.new_undo_group(); }
             match self.edit_commit(e.file, e.rec, e.value.clone()) {
-                Some((f, r)) => { e.file = f; e.rec = r; self.status = (if rename { if super::i18n::is_ru() { format!("ID изменён: «{orig_id}» -> «{id}»") } else { format!("ID changed: «{orig_id}» -> «{id}»") } } else if super::i18n::is_ru() { "Запись изменена (в файл — при сохранении)".to_string() } else { "Record changed (written to the file on save)".to_string() }); }
+                Some((f, r)) => { e.file = f; e.rec = r; self.status = (if super::i18n::is_ru() { "Запись изменена (в файл — при сохранении)".to_string() } else { "Record changed (written to the file on save)".to_string() }); }
                 None => { e.err = self.status.clone(); return false; }
             }
-        }
-        if rename {
-            let n = self.rename_refs(&orig_id, &id);
-            self.undo_group = 0;
-            self.status = if super::i18n::is_ru() { format!("ID изменён: «{orig_id}» -> «{id}», ссылок обновлено: {n}") } else { format!("ID changed: «{orig_id}» -> «{id}», references updated: {n}") };
         }
         if matches!(&tag, b"GMST" | b"FACT" | b"MGEF" | b"SKIL") { self.refresh_lookups(); }
         if let Ok(nv) = self.files[e.file].record_json(e.rec) { e.orig = nv.clone(); e.value = nv; }
         true
-    }
-
-    /// после смены ID объекта правит ссылки на него в записях активного плагина: объекты в ячейках, инвентарь и списки уровней
-    pub fn rename_refs(&mut self, old: &str, new: &str) -> usize {
-        let Some(a) = self.active else { return 0 };
-        let ol = old.to_lowercase();
-        let ob = ol.as_bytes().to_vec();
-        let hit = |raw: &[u8]| !ob.is_ascii() || raw.windows(ob.len()).any(|w| w.eq_ignore_ascii_case(&ob));
-        let recs: Vec<usize> = (1..self.files[a].recs.len()).filter(|&r| {
-            let rc = &self.files[a].recs[r];
-            matches!(&rc.tag, b"CELL" | b"CONT" | b"NPC_" | b"CREA" | b"LEVI" | b"LEVC") && !rc.deleted() && hit(self.files[a].raw(r))
-        }).collect();
-        let (mut n, old_def) = (0, self.defer_rebuild);
-        self.defer_rebuild = true;
-        for r in recs {
-            let Ok(mut v) = self.files[a].record_json(r) else { continue };
-            let tag = self.files[a].recs[r].tag;
-            let mut ch = false;
-            let mut fix = |x: &mut Value, idx: Option<usize>| {
-                let t = match idx { Some(i) => x.get_mut(i), None => x.get_mut("id") };
-                if let Some(t) = t { if t.as_str().map_or(false, |s| s.eq_ignore_ascii_case(old)) { *t = Value::String(new.to_string()); ch = true; } }
-            };
-            let (key, idx) = match &tag { b"CELL" => ("references", None), b"CONT" | b"NPC_" | b"CREA" => ("inventory", Some(1)), b"LEVI" => ("items", Some(0)), _ => ("creatures", Some(0)) };
-            if let Some(arr) = v.get_mut(key).and_then(|x| x.as_array_mut()) { for x in arr.iter_mut() { fix(x, idx); } }
-            if ch && self.edit_commit(a, r, v).is_some() { n += 1; }
-        }
-        self.defer_rebuild = old_def;
-        if self.rebuild_pending { self.rebuild_pending = false; self.rebuild(); }
-        if n > 0 { self.recount_refs(); self.rows.clear(); }
-        n
     }
 }
 
@@ -2831,7 +2831,7 @@ impl App {
                 if let Some(ui) = emb {
                     self.with_dl(d.uid, |app| {
                         // Esc во время переименования темы отменяет только переименование
-                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && app.dl.rename.is_none() && ui.ctx().data(|dt| dt.get_temp::<bool>(egui::Id::new("dlg_is_top"))).unwrap_or(true) && !ui.memory(|m| m.any_popup_open());
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && app.dl.rename.is_none() && app.dl.new_topic.is_none() && ui.ctx().data(|dt| dt.get_temp::<bool>(egui::Id::new("dlg_is_top"))).unwrap_or(true) && !ui.memory(|m| m.any_popup_open());
                         if app.dialogue_ui(ui) || esc { d.open = !app.dl_flush(); }
                     });
                 }
@@ -2966,6 +2966,8 @@ impl App {
             Kind::Use(u) => { close = self.use_dialog(ui, u); }
             Kind::Sr(sw) => { close = self.sr_dialog(ui, sw); }
             Kind::SrPrev(p) => { close = self.sr_prev_dialog(ui, p); }
+            Kind::IdRename(p) => { close = self.rename_dialog(ui, p); }
+            Kind::InfoSwap(p) => { close = self.swap_dialog(ui, p); }
             Kind::PgDlg(pd) => { close = self.pg_dialog(ui, pd); }
             Kind::HlRep(hr) => { close = self.hl_dialog(ui, hr); }
             Kind::AiData(ai) => { close = self.ai_dialog(ui, ai); }
@@ -2977,6 +2979,7 @@ impl App {
             Kind::RefSync(r) => { close = self.refsync_dialog(ui, r); }
             Kind::ResourceLayout(w) => { close = self.layout_dialog(ui, w); }
             Kind::ResourceCleanup(w) => { close = self.cleanup_dialog(ui, w); }
+            Kind::PackZip(w) => { close = self.pack_dialog(ui, w); }
             Kind::UnusedRecords(w) => { close = self.unused_dialog(ui, w); }
             Kind::InteriorGen(w) => { close = self.interior_dialog(ui, w); }
             Kind::DeletedRefs(w) => { close = self.deleted_dialog(ui, w); }
@@ -2995,14 +2998,14 @@ impl App {
             _ => {}
         }
         // Esc закрывает любую форму (не закрывает, пока открыт список или идёт ввод в поле)
-        if matches!(d.kind, Kind::Globals(_) | Kind::Gmst(_) | Kind::Starts(_) | Kind::Prefs | Kind::Clean(_) | Kind::GoTo(_) | Kind::Find(_) | Kind::Info(_) | Kind::Msg(_) | Kind::Use(_) | Kind::Sr(_) | Kind::SrPrev(_) | Kind::Search | Kind::DataPaths(_) | Kind::DialogueComparison(_) | Kind::MeshFinder(_) | Kind::Land | Kind::HlRep(_) | Kind::AiData(_) | Kind::Mj(_) | Kind::Merge(_) | Kind::RefNums(_) | Kind::EsmEsp(_) | Kind::RefSync(_) | Kind::ResourceLayout(_) | Kind::UserGuide(_) | Kind::IconPreview(_) | Kind::ActorPreview(_) | Kind::Ownership(_) | Kind::Transfer(_))
+        if matches!(d.kind, Kind::Globals(_) | Kind::Gmst(_) | Kind::Starts(_) | Kind::Prefs | Kind::Clean(_) | Kind::GoTo(_) | Kind::Find(_) | Kind::Info(_) | Kind::Msg(_) | Kind::Use(_) | Kind::Sr(_) | Kind::SrPrev(_) | Kind::IdRename(_) | Kind::InfoSwap(_) | Kind::Search | Kind::DataPaths(_) | Kind::DialogueComparison(_) | Kind::MeshFinder(_) | Kind::Land | Kind::HlRep(_) | Kind::AiData(_) | Kind::Mj(_) | Kind::Merge(_) | Kind::RefNums(_) | Kind::EsmEsp(_) | Kind::RefSync(_) | Kind::ResourceLayout(_) | Kind::UserGuide(_) | Kind::IconPreview(_) | Kind::ActorPreview(_) | Kind::Ownership(_) | Kind::Transfer(_))
             && ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.ctx().data(|dt| dt.get_temp::<bool>(egui::Id::new("dlg_is_top"))).unwrap_or(true) && !ui.memory(|m| m.any_popup_open()) { close = true; }
         if close { d.open = false; }
     }
 }
 
 fn user_guide(ui: &mut egui::Ui, page: &mut usize) -> bool {
-    let guide = if super::i18n::is_ru() { include_str!("../../USER_GUIDE_ru.md") } else { include_str!("../../USER_GUIDE_en.md") };
+    let guide = super::packed::guide(super::i18n::is_ru());
     let sections: Vec<_> = guide.split("\n# ").map(|s| s.trim_start_matches("# ").split_once('\n').unwrap_or((s, ""))).collect();
     *page = (*page).min(sections.len().saturating_sub(1));
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
@@ -3228,6 +3231,7 @@ impl App {
             if m.item(tl("Save As…"), self.active.is_some()) {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Morrowind", &["esm", "esp"]).save_file() { self.do_save(Some(p.to_string_lossy().to_string())); }
             }
+            if m.item(tl("Save as ZIP with Resources…"), self.active.is_some() && !self.new_plugin) { self.save_zip(); }
             if m.item(tl("Compare Plugins…"), true) { self.open_tool(Kind::Compare, "Compare Plugins", [1000.0, 650.0]); }
             if m.item(tl("Clean Plugin…"), self.active.is_some()) { self.open_tool(Kind::Clean(tools::CleanWin::new()), "Clean Plugin", [760.0, 560.0]); }
             m.sep();
@@ -3473,6 +3477,7 @@ impl App {
         let same = |a: &Kind, b: &Kind| match (a, b) {
             (Kind::ResourceSearch(a), Kind::ResourceSearch(b)) => a.missing == b.missing,
             (Kind::Checks(a), Kind::Checks(b)) => a == b,
+            (Kind::ResourceCleanup(a), Kind::ResourceCleanup(b)) => a.for_layout() == b.for_layout(),
             _ => std::mem::discriminant(a) == std::mem::discriminant(b),
         };
         if let Some(d) = self.dlgs.iter().chain(&self.pending).find(|d| d.open && same(&d.kind, &kind)) {
@@ -3787,7 +3792,7 @@ impl App {
                 }
             };
             let mut act = 0;
-            let mut b = egui::ViewportBuilder::default().with_title(tl("Delete record?")).with_inner_size([560.0, 215.0]).with_resizable(false).with_always_on_top().with_minimize_button(false).with_maximize_button(false);
+            let mut b = egui::ViewportBuilder::default().with_title(tl("Delete record?")).with_inner_size([560.0, if n_inf > 0 { 240.0 } else { 215.0 }]).with_resizable(false).with_always_on_top().with_minimize_button(false).with_maximize_button(false);
             if let Some(i) = app_icon() { b = b.with_icon(i); }
             if let Some(o) = ctx.input(|i| i.viewport().outer_rect) { let c = o.center(); b = b.with_position(egui::pos2(c.x - 280.0, c.y - 95.0)); }
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("mfrcs_confirm_delete"), b, |ctx, class| {
@@ -3798,7 +3803,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(tl("Mark as deleted: the record stays in the plugin with the DELETED flag (as in CS)."));
                     ui.label(tl("Cut out: the record is removed from the plugin completely."));
-                    if n_inf > 0 { ui.label(RichText::new(format!("{} {n_inf}", tl("The topic's responses will be cut out too:"))).color(Color32::from_rgb(200, 90, 60))); }
+                    if n_inf > 0 { ui.label(RichText::new(format!("{} {n_inf}", tl("Mark as deleted leaves the topic's responses in the plugin, Cut out removes them too:"))).color(Color32::from_rgb(200, 90, 60))); }
                     if !can_hard { ui.label(RichText::new(tl("The record belongs to a master file, cutting out is not possible.")).weak()); }
                     else if overrides { ui.label(RichText::new(tl("The plugin overrides a master record: after cutting out, the master version is shown again.")).weak()); }
                     if n_refs + n_lists > 0 {
@@ -3848,6 +3853,7 @@ impl App {
         self.region_paint_window(ctx);
 
         // ---- ход операции MFRJSON (преобразование, маркеры) ----
+        self.rename_step();
         self.repl_step(ctx);
         self.hl_step(ctx);
         if self.mj_show {
@@ -3954,7 +3960,7 @@ impl App {
             let sep = self.st.sep_windows;
             let mut o = true;
             top_win(ctx, sep, "about", tl("About"), centered_help_window(ctx, tl("About"), "about_centered").collapsible(false).default_width(560.0), 560.0, None, Some(&mut o), |ui| {
-                let history = if super::i18n::is_ru() { include_str!("../../CHANGELOG.md") } else { include_str!("../../CHANGELOG_en.md") };
+                let history = super::packed::history(super::i18n::is_ru());
                 if let Some(title) = history.lines().next().and_then(|line| line.strip_prefix("# ")) {
                     ui.heading(title);
                 } else {
@@ -3976,7 +3982,7 @@ impl App {
         if self.show_hist {
             let sep = self.st.sep_windows;
             top_win(ctx, sep, "hist", tl("Version history"), centered_help_window(ctx, tl("Version history"), "history_centered").order(egui::Order::Foreground).default_size([760.0, 560.0]).resizable(true), 760.0, Some(egui::vec2(780.0, 600.0)), Some(&mut self.show_hist), |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| { ui.label(RichText::new(if super::i18n::is_ru() { include_str!("../../CHANGELOG.md") } else { include_str!("../../CHANGELOG_en.md") }).monospace()); });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| { ui.label(RichText::new(super::packed::history(super::i18n::is_ru())).monospace()); });
             });
         }
         if self.show_launch {
@@ -4010,20 +4016,19 @@ impl App {
 
 /// шрифт как в TES CS (Tahoma / MS Sans Serif из Windows), если он есть; иначе остаётся встроенный
 fn load_fonts(ctx: &egui::Context) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::Relaxed) { return; }
+    let done = egui::Id::new("fonts_set");
+    if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(done), true)) { return; }
+    let mut fd = super::packed::fonts();
     let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     for name in ["tahoma.ttf", "micross.ttf", "TAHOMA.TTF"] {
         let p = std::path::Path::new(&win).join("Fonts").join(name);
         if let Ok(bytes) = std::fs::read(&p) {
-            let mut fd = egui::FontDefinitions::default();
             fd.font_data.insert("cs".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
             fd.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "cs".into());
-            ctx.set_fonts(fd);
-            return;
+            break;
         }
     }
+    ctx.set_fonts(fd);
 }
 
 /// Формы-окна становятся «дочерними по владению» главного окна (как диалоги в TES CS): без «Закрепить» они остаются поверх главного окна

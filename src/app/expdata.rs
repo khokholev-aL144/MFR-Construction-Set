@@ -28,7 +28,7 @@ impl App {
     pub fn export_one(&mut self, k: usize, only_new: bool) {
         let (file, label, _) = FILES[k];
         let fname = if only_new { format!("new {file}") } else { file.to_string() };
-        let Some(p) = rfd::FileDialog::new().set_title(format!("Select {label} Export File")).set_file_name(fname).add_filter("Text", &["txt"]).save_file() else { return };
+        let Some(p) = rfd::FileDialog::new().set_title(format!("Select {label} Export File")).set_directory(super::ui::exe_dir()).set_file_name(fname).add_filter("Text", &["txt"]).save_file() else { return };
         let e = csexport::export_file(&self.exp_files(), self.active, only_new, k);
         self.status = match std::fs::write(&p, &e.bytes) {
             Ok(_) => format!("Export Data: {label} — {} → {}", e.rows, p.display()),

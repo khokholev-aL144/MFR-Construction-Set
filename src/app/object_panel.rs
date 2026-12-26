@@ -743,6 +743,7 @@ mod tests {
     #[test]
     fn tile_keeps_both_id_lines_visible_and_rotates_under_the_pointer() {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app::packed::fonts());
         ctx.style_mut(|style| {
             style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(14.));
             style.interaction.tooltip_delay = 0.;

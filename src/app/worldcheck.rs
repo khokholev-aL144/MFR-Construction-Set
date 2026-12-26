@@ -82,7 +82,7 @@ impl Check {
 
     fn scope(self) -> &'static str {
         match self {
-            Self::Models => "Loads referenced meshes and checks for renderable geometry.",
+            Self::Models => "Loads referenced meshes and checks for renderable geometry and missing textures.",
             Self::Doors => "Lists exterior doors without a teleport destination.",
             Self::Interiors => {
                 "Lists interiors with no incoming or outgoing teleport to a different cell."
@@ -135,6 +135,7 @@ pub struct WorldCheck {
     bases: HashSet<String>,
     links: HashSet<CellKey>,
     model_results: HashMap<String, Option<String>>,
+    textures: HashMap<String, bool>,
     assets: Option<Assets>,
     rows: Vec<Row>,
     repairs: Vec<Repair>,
@@ -183,6 +184,7 @@ impl WorldCheck {
             bases: HashSet::new(),
             links: HashSet::new(),
             model_results: HashMap::new(),
+            textures: HashMap::new(),
             assets: None,
             rows: Vec::new(),
             repairs: Vec::new(),
@@ -376,6 +378,7 @@ impl WorldCheck {
                 return;
             }
             let assets = self.assets.as_mut().unwrap();
+            let textures = &mut self.textures;
             let reason = self
                 .model_results
                 .entry(mesh.to_lowercase())
@@ -388,7 +391,10 @@ impl WorldCheck {
                         Ok(parts) if parts.is_empty() => {
                             Some(tl("Model has no renderable geometry").to_string())
                         }
-                        _ => None,
+                        _ => {
+                            let lost = super::resource_search::missing_textures(&bytes, assets, textures);
+                            (!lost.is_empty()).then(|| format!("{} {}", tl("Textures not found:"), lost.join(", ")))
+                        }
                     }
                 });
             if let Some(reason) = reason {
@@ -1122,18 +1128,12 @@ impl WorldCheck {
 }
 
 pub(super) fn save_text_report(title: &str, report: &str) -> Option<String> {
-    let name = title.replace('/', "-");
-    let mut path = rfd::FileDialog::new()
-        .set_title(tl("Save report"))
-        .set_file_name(format!("MFRCS - {name}.txt"))
-        .add_filter("TXT", &["txt"])
-        .save_file()?;
-    if path.extension().is_none() {
-        path.set_extension("txt");
-    }
+    // рядом с редактором, как отчёты остальных функций; прежний отчёт с тем же названием заменяется
+    let name: String = title.trim_end_matches('…').chars().map(|c| if "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
+    let path = super::ui::exe_dir().join(format!("MFRCS - {name}.txt"));
     let report = report.replace('\n', "\r\n");
-    Some(match std::fs::write(&path, report) {
-        Ok(()) => format!("{} {}", tl("Report saved:"), path.display()),
+    Some(match mfrcs::fileio::atomic_write(&path, report.as_bytes(), None) {
+        Ok(_) => format!("{} {}", tl("Report saved:"), path.display()),
         Err(error) => format!("{} {error}", tl("Could not save report:")),
     })
 }

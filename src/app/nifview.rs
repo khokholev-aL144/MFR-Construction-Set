@@ -32,16 +32,17 @@ struct Obj {
     props: Vec<i32>,
     /// первый контроллер в цепочке (-1 - нет)
     ctrl: i32,
+    flags: u16,
 }
 
 enum Block {
-    Node { o: Obj, children: Vec<i32>, collision: bool, switch: Option<usize>, effects: Vec<i32> },
+    Node { o: Obj, children: Vec<i32>, collision: bool, switch: Option<usize>, effects: Vec<i32>, bill: bool },
     Shape { o: Obj, data: i32, skin: i32 },
     Skin { data: i32, bones: Vec<i32> },
     SkinData { all: Xf, bones: Vec<([[f32; 3]; 3], [f32; 3], f32, Vec<(u16, f32)>)> },
     Data { v: Vec<[f32; 3]>, n: Vec<[f32; 3]>, uv: Vec<[f32; 2]>, extra_uv: Vec<Vec<[f32; 2]>>, tris: Vec<[u16; 3]>, col: Vec<[f32; 4]> },
     PData { v: Vec<[f32; 3]>, sizes: Vec<f32>, radius: f32, active: usize, nump: usize },
-    Tex { base: i32, clamp: u32, detail: Option<DetailSlot>, decal: Option<DetailSlot>, bump: Option<BumpSlot> },
+    Tex { base: i32, clamp: u32, detail: Option<DetailSlot>, decal: Option<DetailSlot>, glow: Option<DetailSlot>, bump: Option<BumpSlot> },
     /// NiTextureEffect: карта окружения (env map) и ее текстура
     TexEffect { src: i32, env: bool },
     Source { file: String },
@@ -85,7 +86,7 @@ fn av_object(r: &mut Rd) -> Result<Obj, String> {
             _ => return Err("bound".into()),
         }
     }
-    Ok(Obj { name, hidden: flags & 1 != 0, t, r: m, s, props, ctrl })
+    Ok(Obj { name, hidden: flags & 1 != 0, t, r: m, s, props, ctrl, flags })
 }
 
 pub fn debug_types(bytes: &[u8]) -> Vec<String> {
@@ -168,7 +169,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Block>, Vec<i32>), String> {
                         _ => None,
                     };
                     if ty == "NiLODNode" { r.skip(16)?; let n = r.u32()? as usize; if n > 1000 { return Err("lod".into()); } r.skip(n * 8)?; }
-                    Block::Node { collision: ty == "RootCollisionNode" || ty == "AvoidNode", o, children: ch, switch: sw, effects }
+                    Block::Node { collision: ty == "RootCollisionNode" || ty == "AvoidNode", o, children: ch, switch: sw, effects, bill: ty == "NiBillboardNode" }
                 }
                 "NiAmbientLight" | "NiDirectionalLight" | "NiPointLight" | "NiSpotLight" => {
                     av_object(&mut r)?;
@@ -268,6 +269,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Block>, Vec<i32>), String> {
                     let mut clamp = 3;
                     let mut detail = None;
                     let mut decal = None;
+                    let mut glow = None;
                     let mut bump = None;
                     for i in 0..cnt {
                         if r.u32()? != 0 {
@@ -277,6 +279,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Block>, Vec<i32>), String> {
                             let uv_set = r.u32()? as usize;
                             r.skip(6)?;
                             if i == 2 && src >= 0 { detail = Some(DetailSlot { source: src, clamp: cl, uv_set }); }
+                            if i == 4 && src >= 0 { glow = Some(DetailSlot { source: src, clamp: cl, uv_set }); }
                             if i == 6 && src >= 0 { decal = Some(DetailSlot { source: src, clamp: cl, uv_set }); }
                             slots.push((i, src));
                             if i == 0 { base = src; clamp = cl; }
@@ -290,7 +293,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Block>, Vec<i32>), String> {
                         }
                     }
                     if std::env::var_os("NIFDBG").is_some() { eprintln!("texprop #{} apply={} slots={:?}", blocks.len(), apply, slots); }
-                    Block::Tex { base, clamp, detail, decal, bump }
+                    Block::Tex { base, clamp, detail, decal, glow, bump }
                 }
                 "NiTextureEffect" => {
                     let _ = av_object(&mut r)?;
@@ -307,7 +310,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Block>, Vec<i32>), String> {
                 "NiTextureProperty" => {
                     obj_net(&mut r)?;
                     r.u16()?;
-                    Block::Tex { base: r.i32()?, clamp: 3, detail: None, decal: None, bump: None }
+                    Block::Tex { base: r.i32()?, clamp: 3, detail: None, decal: None, glow: None, bump: None }
                 }
                 "NiImage" => {
                     let external = r.u8()? != 0;
@@ -477,6 +480,22 @@ fn node_worlds(blocks: &[Block], roots: &[i32]) -> HashMap<i32, Xf> {
     out
 }
 
+/// узел NiBillboardNode: в игре и TES CS всё под ним повёрнуто к камере (+X узла — вправо, +Y — вверх, +Z — к зрителю).
+/// `rel` — преобразование внутри узла, `pole` — узел только крутится вокруг вертикали
+#[derive(Clone, Copy)]
+struct Face { center: [f32; 3], rel: Xf, pole: bool }
+
+impl Face {
+    fn of(o: &Obj, w: &Xf) -> Option<Face> {
+        let up = w.rot([0.0, 1.0, 0.0])[2];
+        // режим — биты 5-6: 1 — вокруг своей оси Y (дальше умеем только стоящую вертикально), остальные — к камере
+        match (o.flags >> 5) & 3 {
+            1 if up < 0.95 => None,
+            mode => Some(Face { center: w.t, rel: Xf { s: w.s, ..Xf::id() }, pole: mode == 1 }),
+        }
+    }
+}
+
 /// вершины и нормали скиннутой модели в позе по умолчанию: сумма по костям вес * (мир кости * преобразование кости из NiSkinData) * вершина
 fn skinned(blocks: &[Block], skin: i32, v: &[[f32; 3]], nn: &[[f32; 3]], worlds: &HashMap<i32, Xf>) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
     if skin < 0 { return None; }
@@ -505,7 +524,7 @@ fn skinned(blocks: &[Block], skin: i32, v: &[[f32; 3]], nn: &[[f32; 3]], worlds:
 }
 
 #[derive(Clone, Copy)]
-struct Mat { tex: Option<i32>, detail: Option<DetailSlot>, decal: Option<DetailSlot>, clamp: u32, col: [f32; 3], ambient: [f32; 3], emissive: [f32; 3], alpha: f32, mode: u8, thr: u8, two: bool, bump: Option<BumpSlot>, env: Option<i32> }
+struct Mat { tex: Option<i32>, detail: Option<DetailSlot>, decal: Option<DetailSlot>, glow: Option<DetailSlot>, clamp: u32, col: [f32; 3], ambient: [f32; 3], emissive: [f32; 3], alpha: f32, mode: u8, thr: u8, two: bool, bump: Option<BumpSlot>, env: Option<i32> }
 
 fn sample(tex: &TexImg, uv: [[f32; 2]; 3], bary: [f32; 3], clamp: u32) -> &[u8] {
     let coord = |axis: usize, size: usize, wrap: bool| {
@@ -522,7 +541,7 @@ fn apply_props(blocks: &[Block], o: &Obj, mat: Mat) -> Mat {
     let mut m = mat;
     for &p in &o.props {
         match blocks.get(p as usize) {
-            Some(Block::Tex { base, clamp, detail, decal, bump }) if *base >= 0 => { m.tex = Some(*base); m.detail = *detail; m.decal = *decal; m.clamp = *clamp; m.bump = *bump; }
+            Some(Block::Tex { base, clamp, detail, decal, glow, bump }) if *base >= 0 => { m.tex = Some(*base); m.detail = *detail; m.decal = *decal; m.glow = *glow; m.clamp = *clamp; m.bump = *bump; }
             Some(Block::Material { ambient, diffuse, emissive, alpha }) => {
                 m.ambient = *ambient; m.col = *diffuse; m.emissive = *emissive; m.alpha = *alpha;
             }
@@ -546,7 +565,7 @@ impl Mat {
 
 struct TriDetail { tex: Rc<TexImg>, uv: [[f32; 2]; 3], clamp: u32 }
 
-struct Tri { v: [[f32; 3]; 3], n: [[f32; 3]; 3], uv: [[f32; 2]; 3], tex: Option<Rc<TexImg>>, detail: Option<TriDetail>, decal: Option<TriDetail>, decal_alpha: [f32; 3], col: [f32; 3], emissive: [f32; 3], alpha: f32, mode: u8, thr: u8, two: bool, clamp: u32, fnm: [f32; 3] }
+struct Tri { v: [[f32; 3]; 3], n: [[f32; 3]; 3], uv: [[f32; 2]; 3], tex: Option<Rc<TexImg>>, detail: Option<TriDetail>, decal: Option<TriDetail>, glow: Option<TriDetail>, decal_alpha: [f32; 3], col: [f32; 3], emissive: [f32; 3], alpha: f32, mode: u8, thr: u8, two: bool, clamp: u32, fnm: [f32; 3] }
 
 fn collect(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat, loader: &mut dyn FnMut(&str) -> Option<Rc<TexImg>>, cache: &mut HashMap<i32, Option<Rc<TexImg>>>, out: &mut Vec<Tri>, depth: usize) {
     if idx < 0 || depth > 64 || !spend() { return; }
@@ -554,12 +573,13 @@ fn collect(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: 
     let local = |o: &Obj| Xf { r: o.r, t: o.t, s: o.s };
     let low = |n: &str| n.to_lowercase();
     match b {
-        Block::Node { o, children, collision, switch, .. } => {
+        Block::Node { o, children, collision, switch, bill, .. } => {
             let n = low(&o.name);
             if *collision || o.hidden || n.contains("marker") || n.starts_with("bounding box") { return; }
             let mut transform = local(o);
             if depth == 0 && o.name.eq_ignore_ascii_case("blood_decal") { transform.s = 1.0; }
-            let w = xf.then(&transform);
+            let mut w = xf.then(&transform);
+            if *bill && Face::of(o, &w).is_some_and(|f| !f.pole) { w.r = VIEW.get(); }
             let m = apply_props(blocks, o, mat);
             for (i, &ch) in children.iter().enumerate() {
                 if switch.is_none_or(|selected| selected == i) {
@@ -582,6 +602,7 @@ fn collect(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: 
             };
             let detail = m.detail.and_then(&mut layer);
             let decal = m.decal.and_then(&mut layer);
+            let glow = m.glow.and_then(&mut layer);
             if std::env::var("NIFDBG").is_ok() {
                 let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
                 for t in uv { for k in 0..2 { a[k] = a[k].min(t[k]); b[k] = b[k].max(t[k]); } }
@@ -607,15 +628,21 @@ fn collect(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: 
                 };
                 let detail = detail.as_ref().and_then(layer);
                 let decal = decal.as_ref().and_then(layer);
+                let glow = glow.as_ref().and_then(layer);
                 let decal_alpha = [a, b2, c2].map(|i| vertex_colors.get(i).map_or(m.alpha, |c| c[3]));
                 let ambient = m.additive_ambient();
                 let emissive = if m.tex.is_some() && img.is_none() { [0.0; 3] }
                     else { std::array::from_fn(|i| m.emissive[i].max(ambient[i])) };
-                out.push(Tri { v: [p0, p1, p2], n: [nrm(a), nrm(b2), nrm(c2)], uv: [g(a), g(b2), g(c2)], tex: img.clone(), detail, decal, decal_alpha, col, emissive, alpha: m.alpha, mode: m.mode, thr: m.thr, two: m.two, clamp: m.clamp, fnm });
+                out.push(Tri { v: [p0, p1, p2], n: [nrm(a), nrm(b2), nrm(c2)], uv: [g(a), g(b2), g(c2)], tex: img.clone(), detail, decal, glow, decal_alpha, col, emissive, alpha: m.alpha, mode: m.mode, thr: m.thr, two: m.two, clamp: m.clamp, fnm });
             }
         }
         _ => {}
     }
+}
+
+thread_local! {
+    /// оси зрителя превью (вправо, вверх, к зрителю — по столбцам) для узлов, повёрнутых к камере
+    static VIEW: std::cell::Cell<[[f32; 3]; 3]> = const { std::cell::Cell::new([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]]) };
 }
 
 /// размер итоговой картинки
@@ -623,10 +650,12 @@ pub const SIZE: usize = 256;
 
 fn render_in(bytes: &[u8], yaw_deg: f32, pitch_deg: f32, size: usize, ss: usize, loader: &mut dyn FnMut(&str) -> Option<Rc<TexImg>>) -> Result<Vec<u8>, String> {
     let (blocks, roots) = parse(bytes)?;
+    let ((sy, cy), (sp, cp)) = (yaw_deg.to_radians().sin_cos(), pitch_deg.to_radians().sin_cos());
+    VIEW.set([[cy, sy * sp, -sy * cp], [-sy, cy * sp, -cy * cp], [0.0, cp, sp]]);
     let mut tris: Vec<Tri> = vec![];
     let mut cache = HashMap::new();
     let worlds = node_worlds(&blocks, &roots);
-    for r in roots { collect(&blocks, &worlds, r, &Xf::id(), Mat { tex: None, detail: None, decal: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, loader, &mut cache, &mut tris, 0); }
+    for r in roots { collect(&blocks, &worlds, r, &Xf::id(), Mat { tex: None, detail: None, decal: None, glow: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, loader, &mut cache, &mut tris, 0); }
     raster_preview(tris, yaw_deg, pitch_deg, size, ss)
 }
 
@@ -711,13 +740,14 @@ fn raster_preview(mut tris: Vec<Tri>, yaw_deg: f32, pitch_deg: f32, size: usize,
                     }
                     albedo = [rgba[0], rgba[1], rgba[2]].map(|c| c as f32 / 255.0);
                 }
+                let vertex_alpha = (0..3).map(|i| bary[i] * t.decal_alpha[i]).sum::<f32>().clamp(0.0, 1.0);
+                if t.mode == 2 || t.mode == 6 { alpha *= vertex_alpha; }
                 if let Some(detail) = &t.detail {
                     let rgba = sample(&detail.tex, detail.uv, bary, detail.clamp);
                     for i in 0..3 { albedo[i] = (albedo[i] * rgba[i] as f32 * (2.0 / 255.0)).min(1.0); }
                 }
                 if let Some(decal) = &t.decal {
                     let rgba = sample(&decal.tex, decal.uv, bary, decal.clamp);
-                    let vertex_alpha = (0..3).map(|i| bary[i] * t.decal_alpha[i]).sum::<f32>();
                     let blend = (vertex_alpha * f32::from(rgba[3]) / 255.0).clamp(0.0, 1.0);
                     for i in 0..3 { albedo[i] += (f32::from(rgba[i]) / 255.0 - albedo[i]) * blend; }
                 }
@@ -728,9 +758,9 @@ fn raster_preview(mut tris: Vec<Tri>, yaw_deg: f32, pitch_deg: f32, size: usize,
                 let d = -(n[0] * light[0] + n[1] * light[1] + n[2] * light[2]);
                 let lit = 0.50 + 0.55 * d.max(0.0);
                 let o = zi * 4;
-                let c3: [f32; 3] = std::array::from_fn(|i| (albedo[i] * (t.col[i] * lit).max(t.emissive[i])).min(1.0));
+                let shine = t.glow.as_ref().map(|g| sample(&g.tex, g.uv, bary, g.clamp));
+                let c3: [f32; 3] = std::array::from_fn(|i| (albedo[i] * (t.col[i] * lit).max(t.emissive[i]) + shine.map_or(0.0, |s| f32::from(s[i]) / 255.0)).min(1.0));
                 if t.mode == 6 {
-                    alpha *= t.alpha;
                     for k in 0..3 { img[o + k] = (img[o + k] + c3[k] * alpha).min(1.0); }
                     img[o + 3] = (img[o + 3] + alpha * (c3[0] + c3[1] + c3[2]) / 3.0).min(1.0);
                 } else if t.mode == 2 {
@@ -770,9 +800,14 @@ fn raster_preview(mut tris: Vec<Tri>, yaw_deg: f32, pitch_deg: f32, size: usize,
 pub struct RawPart {
     pub name: String,
     pub v: Vec<[f32; 3]>, pub n: Vec<[f32; 3]>, pub uv: Vec<[f32; 2]>, pub c: Vec<[f32; 4]>, pub idx: Vec<u32>,
-    pub detail: Option<RawDetail>, pub decal: Option<RawDetail>, pub bump: Option<RawBump>, pub ambient: [f32; 3], pub emissive: [f32; 3],
+    pub detail: Option<RawDetail>, pub decal: Option<RawDetail>, pub glow: Option<RawDetail>, pub bump: Option<RawBump>, pub ambient: [f32; 3], pub emissive: [f32; 3],
     pub tex: Option<String>, pub env: Option<String>, pub mode: u8, pub thr: u8, pub two: bool, pub col: [f32; 3], pub alpha: f32, pub clamp: u32, pub coll: bool, pub bill: bool, pub mk: bool,
+    /// часть, повёрнутая к камере: середина и сдвиги вершин вправо, вверх и к зрителю
+    pub face: Option<RawFace>,
 }
+
+#[derive(Clone)]
+pub struct RawFace { pub center: [f32; 3], pub at: Vec<[f32; 3]>, pub pole: bool }
 
 #[derive(Clone)]
 pub struct RawDetail {
@@ -792,13 +827,13 @@ fn detail_uv<'a>(base: &'a [[f32; 2]], extra: &'a [Vec<[f32; 2]>], set: usize) -
     if set == 0 { Some(base) } else { extra.get(set - 1).map(Vec::as_slice) }
 }
 
-fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat, coll: bool, out: &mut Vec<RawPart>, depth: usize) {
+fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, face: Option<Face>, mat: Mat, coll: bool, out: &mut Vec<RawPart>, depth: usize) {
     if idx < 0 || depth > 64 || !spend() { return; }
     let Some(b) = blocks.get(idx as usize) else { return };
     let local = |o: &Obj| Xf { r: o.r, t: o.t, s: o.s };
     let skip_name = |n: &str| { let n = n.to_lowercase(); n.trim() == "tri shadow" && depth > 0 || depth > 0 && ((n.contains("marker") && !KEEP_MARKERS.get()) || n.starts_with("bounding box")) };
     match b {
-        Block::Node { o, children, collision, switch, effects } => {
+        Block::Node { o, children, collision, switch, effects, bill } => {
             if o.hidden && !coll && !*collision { return; }
             if skip_name(&o.name) { return; }
             // как в Morrowind и TES CS: поворот и сдвиг корневого узла игнорируются (у модулей гномов in_dwrv_corr3/4 поворот 90 градусов, у dwrv_shaft30 сдвиг -600 по Z)
@@ -808,12 +843,13 @@ fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat
             // The placed reference supplies the scale of these decal meshes in TES CS.
             if depth == 0 && o.name.eq_ignore_ascii_case("blood_decal") { lo.s = 1.0; }
             let w = xf.then(&lo);
+            let face = match face { Some(f) => Some(Face { rel: f.rel.then(&lo), ..f }), None if *bill => Face::of(o, &w), None => None };
             let mut m = apply_props(blocks, o, mat);
             // карта окружения узла (NiTextureEffect) действует на все его потомки: в Morrowind ее видно на частях со слотом bump
             for &e in effects { if let Some(Block::TexEffect { src, env: true }) = blocks.get(e as usize) { if *src >= 0 { m.env = Some(*src); } } }
             for (i, &ch) in children.iter().enumerate() {
                 if switch.is_none_or(|selected| selected == i) {
-                    walk(blocks, worlds, ch, &w, m, coll || *collision, out, depth + 1);
+                    walk(blocks, worlds, ch, &w, face, m, coll || *collision, out, depth + 1);
                 }
             }
         }
@@ -856,7 +892,7 @@ fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat
                     else if tl.contains("smoke") { ([0.45, 0.43, 0.42], 0.35) }
                     else { (m.col, m.alpha) };
                 let pmode = if m.mode == 6 || m.mode == 2 { m.mode } else { 2 };
-                out.push(RawPart { name: o.name.clone(), v: pv, n: pn, uv: puv, c: vec![[1.0; 4]; n], idx: pidx, detail: None, decal: None, bump: None, ambient: [0.0; 3], emissive: [0.0; 3], tex, env: None, mode: pmode, thr: 0, two: true, col: pcol, alpha: pal, clamp: m.clamp, coll: false, bill: true, mk });
+                out.push(RawPart { name: o.name.clone(), v: pv, n: pn, uv: puv, c: vec![[1.0; 4]; n], idx: pidx, detail: None, decal: None, glow: None, bump: None, ambient: [0.0; 3], emissive: [0.0; 3], tex, env: None, mode: pmode, thr: 0, two: true, col: pcol, alpha: pal, clamp: m.clamp, coll: false, bill: true, mk, face: None });
                 return;
             }
             let Some(Block::Data { v, n: nn, uv, extra_uv, tris, col }) = blocks.get(*data as usize) else { return };
@@ -867,6 +903,7 @@ fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat
             };
             let detail = m.detail.and_then(layer);
             let decal = m.decal.and_then(layer);
+            let glow = m.glow.and_then(layer);
             let bump = m.bump.and_then(|slot| Some(RawBump {
                 map: layer(slot.texture)?, luma: slot.luma, matrix: slot.matrix,
             }));
@@ -876,9 +913,10 @@ fn walk(blocks: &[Block], worlds: &HashMap<i32, Xf>, idx: i32, xf: &Xf, mat: Mat
                 Some(x) => x,
                 None => (v.iter().map(|p| w.apply(*p)).collect(), nn.iter().map(|p| w.rot(*p)).collect()),
             };
+            let face = face.filter(|_| !coll && *skin < 0).map(|f| { let r = f.rel.then(&local(o)); RawFace { center: f.center, at: v.iter().map(|p| r.apply(*p)).collect(), pole: f.pole } });
             out.push(RawPart {
-                name: o.name.clone(), v: wv, n: wn, uv: uv.clone(), c: col.clone(), idx, detail, decal, bump, ambient: m.additive_ambient(), emissive: m.emissive,
-                tex, env: if m.bump.is_some() { m.env.and_then(|src| match blocks.get(src as usize) { Some(Block::Source { file }) => Some(file.clone()), _ => None }) } else { None }, mode: m.mode, thr: m.thr, two: m.two, col: m.col, alpha: m.alpha, clamp: m.clamp, coll, bill: false, mk,
+                name: o.name.clone(), v: wv, n: wn, uv: uv.clone(), c: col.clone(), idx, detail, decal, glow, bump, ambient: m.additive_ambient(), emissive: m.emissive,
+                tex, env: if m.bump.is_some() { m.env.and_then(|src| match blocks.get(src as usize) { Some(Block::Source { file }) => Some(file.clone()), _ => None }) } else { None }, mode: m.mode, thr: m.thr, two: m.two, col: m.col, alpha: m.alpha, clamp: m.clamp, coll, bill: false, mk, face,
             });
         }
         _ => {}
@@ -896,7 +934,7 @@ fn extract_in(bytes: &[u8], keep_markers: bool) -> Result<Vec<RawPart>, String> 
     let (blocks, roots) = parse(bytes)?;
     let mut out = vec![];
     let worlds = node_worlds(&blocks, &roots);
-    for r in roots { walk(&blocks, &worlds, r, &Xf::id(), Mat { tex: None, detail: None, decal: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, false, &mut out, 0); }
+    for r in roots { walk(&blocks, &worlds, r, &Xf::id(), None, Mat { tex: None, detail: None, decal: None, glow: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, false, &mut out, 0); }
     Ok(out)
 }
 
@@ -919,7 +957,7 @@ fn extract_on_in(bytes: &[u8], skel: &Skel, attach: &str) -> Result<Vec<RawPart>
     for (i, w) in worlds.iter_mut() { if let Some(Block::Node { o, .. }) = blocks.get(*i as usize) { if let Some(sw) = skel.get(&o.name.to_lowercase()) { *w = *sw; } } }
     let base = skel.get(&attach.to_lowercase()).copied().unwrap_or(Xf::id());
     let mut out = vec![];
-    for r in roots { walk(&blocks, &worlds, r, &base, Mat { tex: None, detail: None, decal: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, false, &mut out, 0); }
+    for r in roots { walk(&blocks, &worlds, r, &base, None, Mat { tex: None, detail: None, decal: None, glow: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None }, false, &mut out, 0); }
     Ok(out)
 }
 
@@ -930,6 +968,7 @@ pub(super) fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Strin
     super::ui::QUIET_PANIC.with(|q| q.set(false));
     r
 }
+#[cfg(test)]
 pub fn render(bytes: &[u8], yaw_deg: f32, loader: &mut dyn FnMut(&str) -> Option<Rc<TexImg>>) -> Result<Vec<u8>, String> { guard(|| render_in(bytes, yaw_deg, 12., SIZE, 2, loader)) }
 pub(super) fn tile_render(bytes: &[u8], yaw: f32, pitch: u8, loader: &mut dyn FnMut(&str) -> Option<Rc<TexImg>>) -> Result<Vec<u8>, String> {
     guard(|| render_in(bytes, yaw, f32::from(pitch), SIZE, 2, loader))
@@ -942,6 +981,7 @@ pub(super) fn portrait_render(parts: Vec<RawPart>, yaw: f32, loader: &mut dyn Fn
         let tex = part.tex.as_deref().and_then(&mut *loader);
         let detail = part.detail.as_ref().and_then(|d| loader(&d.texture).map(|tex| (d, tex)));
         let decal = part.decal.as_ref().and_then(|d| loader(&d.texture).map(|tex| (d, tex)));
+        let glow = part.glow.as_ref().and_then(|d| loader(&d.texture).map(|tex| (d, tex)));
         for face in part.idx.chunks_exact(3) {
             let i = [face[0] as usize, face[1] as usize, face[2] as usize];
             if i.iter().any(|&n| n >= part.v.len()) { continue; }
@@ -953,9 +993,10 @@ pub(super) fn portrait_render(parts: Vec<RawPart>, yaw: f32, loader: &mut dyn Fn
             };
             let detail = detail.as_ref().map(layer);
             let decal = decal.as_ref().map(layer);
+            let glow = glow.as_ref().map(layer);
             let decal_alpha = i.map(|n| part.c.get(n).map_or(part.alpha, |c| c[3]));
             tris.push(Tri {
-                v, n, uv, tex: tex.clone(), detail, decal, decal_alpha, col: part.col, emissive: part.emissive,
+                v, n, uv, tex: tex.clone(), detail, decal, glow, decal_alpha, col: part.col, emissive: part.emissive,
                 alpha: part.alpha, mode: part.mode, thr: part.thr, two: part.two, clamp: part.clamp,
                 fnm: cross(sub(v[1], v[0]), sub(v[2], v[0])),
             });
@@ -975,6 +1016,37 @@ pub fn extract_on(bytes: &[u8], skel: &Skel, attach: &str) -> Result<Vec<RawPart
 #[cfg(test)]
 mod fuzz {
     use super::*;
+    #[test]
+    fn billboard_node_turns_to_the_viewer_and_keeps_the_glow_layer() {
+        let obj = |t, props: Vec<i32>, flags| Obj { name: String::new(), hidden: false, t, r: Xf::id().r, s: 2.0, props, ctrl: -1, flags };
+        let scene = |flags| vec![
+            Block::Node { o: obj([0.; 3], vec![], 0), children: vec![1], collision: false, switch: None, effects: vec![], bill: false },
+            Block::Node { o: obj([0., 0., 5.], vec![], flags), children: vec![2], collision: false, switch: None, effects: vec![], bill: true },
+            Block::Shape { o: obj([1., 0., 0.], vec![4], 0), data: 3, skin: -1 },
+            Block::Data { v: vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]], n: vec![], uv: vec![[0.; 2]; 3], extra_uv: vec![], tris: vec![[0, 1, 2]], col: vec![] },
+            Block::Tex { base: 5, clamp: 3, detail: None, decal: None, glow: Some(DetailSlot { source: 6, clamp: 3, uv_set: 0 }), bump: None },
+            Block::Source { file: "base.dds".into() }, Block::Source { file: "shine.dds".into() },
+        ];
+        let part = |flags| {
+            VISIT_BUDGET.with(|b| b.set(100));
+            let mut out = vec![];
+            let mat = Mat { tex: None, detail: None, decal: None, glow: None, clamp: 3, col: [1.0, 1.0, 1.0], ambient: [0.0; 3], emissive: [0.0; 3], alpha: 1.0, mode: 0, thr: 0, two: false, bump: None, env: None };
+            walk(&scene(flags), &HashMap::new(), 0, &Xf::id(), None, mat, false, &mut out, 0);
+            assert_eq!(out.len(), 1);
+            out.remove(0)
+        };
+        let turned = part(0);
+        assert_eq!(turned.glow.as_ref().map(|g| g.texture.as_str()), Some("shine.dds"));
+        let face = turned.face.expect("узел повёрнут к камере");
+        assert!(!face.pole);
+        // положение узла и масштабы всех уровней сохраняются, сдвиг ребёнка идёт вправо по экрану
+        assert_eq!(face.center, [0., 0., 10.]);
+        assert_eq!(face.at[0], [4., 0., 0.]);
+        assert_eq!(face.at[2], [4., 8., 0.]);
+        // вращение вокруг вертикали: ось узла лежит в плоскости, поэтому такая часть остаётся на месте
+        assert!(part(1 << 5).face.is_none());
+    }
+
     fn rng(s: &mut u64) -> u64 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; *s }
     #[test]
     #[ignore = "requires Anvil meshes and textures from Tamriel Data"]
@@ -1060,6 +1132,21 @@ mod fuzz {
         let tinted = preview.chunks_exact(4).filter(|pixel| pixel[0] > pixel[1].saturating_add(12)).count();
         eprintln!("{tinted} visible red pixels in the textured preview");
         assert!(tinted > 100);
+    }
+
+    /// Превью моделей в PNG: MFRCS_TEST_GAME, MFRCS_TEST_MODELS (пути через ;), MFRCS_TEST_OUT.
+    #[test]
+    #[ignore = "requires local meshes"]
+    fn render_local_models() {
+        let mut assets = super::super::assets::Assets::new(std::env::var("MFRCS_TEST_GAME").unwrap().into());
+        for (i, model) in std::env::var("MFRCS_TEST_MODELS").unwrap().split(';').enumerate() {
+            let bytes = assets.read("Meshes", model).unwrap();
+            let img = render(&bytes, 0.0, &mut |image| assets.rgba("Textures", image)).unwrap();
+            let clear = img.chunks_exact(4).filter(|p| p[3] == 0).count();
+            eprintln!("{model}: {clear} of {} pixels transparent", img.len() / 4);
+            let side = ((img.len() / 4) as f64).sqrt() as u32;
+            image::RgbaImage::from_raw(side, side, img).unwrap().save(format!("{}/{i}.png", std::env::var("MFRCS_TEST_OUT").unwrap())).unwrap();
+        }
     }
 
     #[test]

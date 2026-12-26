@@ -4,7 +4,7 @@ use eframe::glow::{self, HasContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-pub const VSTRIDE: usize = 18; // pos3 nrm3 uv2 col4 detail_uv2 bump_uv2 decal_uv2
+pub const VSTRIDE: usize = 20; // pos3 nrm3 uv2 col4 detail_uv2 bump_uv2 decal_uv2 glow_uv2
 pub const ISTRIDE: usize = 20; // матрица 16 + тон 4
 
 pub const KIND_MODEL: u8 = 0;
@@ -12,11 +12,14 @@ pub const KIND_COLL: u8 = 1;
 pub const KIND_LAND: u8 = 2;
 pub const KIND_WATER: u8 = 3;
 pub const KIND_BILL: u8 = 4;
+/// части, повёрнутые к камере: целиком и вокруг вертикали
+pub const KIND_FACE: u8 = 5;
+pub const KIND_POLE: u8 = 6;
 
 #[derive(Clone, Copy)]
 pub struct BumpData { pub id: usize, pub clamp: u32, pub luma: [f32; 2], pub matrix: [f32; 4] }
 
-pub struct PartData { pub verts: Vec<f32>, pub idx: Vec<u32>, pub env: Option<usize>, pub detail: Option<(usize, u32)>, pub decal: Option<(usize, u32)>, pub bump: Option<BumpData>, pub material_ambient: [f32; 3], pub emissive: [f32; 3], pub tex: Option<usize>, pub mode: u8, pub thr: u8, pub two: bool, pub col: [f32; 4], pub clamp: u32, pub kind: u8 }
+pub struct PartData { pub verts: Vec<f32>, pub idx: Vec<u32>, pub env: Option<usize>, pub detail: Option<(usize, u32)>, pub decal: Option<(usize, u32)>, pub glow: Option<(usize, u32)>, pub bump: Option<BumpData>, pub material_ambient: [f32; 3], pub emissive: [f32; 3], pub tex: Option<usize>, pub mode: u8, pub thr: u8, pub two: bool, pub col: [f32; 4], pub clamp: u32, pub kind: u8 }
 pub struct TexData { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
 #[derive(Clone, Copy)]
 pub struct LineV { pub p: [f32; 3], pub c: [f32; 4] }
@@ -44,6 +47,8 @@ pub struct Frame {
     pub lights: Vec<[f32; 8]>,
     pub bg: [f32; 3],
     pub batches: Vec<Batch>,
+    /// части вокруг камеры (купол неба): дальняя граница видимости их не режет
+    pub domes: Vec<usize>,
     pub sel_batches: Vec<Batch>,
     pub ownership_batches: Vec<Batch>,
     pub lines_depth: Vec<LineV>,
@@ -56,6 +61,14 @@ pub struct Shared {
     pub parts_new: Vec<(usize, PartData)>,
     pub parts_remove: Vec<usize>,
     pub tex_new: Vec<(usize, TexData)>,
+    /// объём текстур в tex_new
+    pub tex_bytes: usize,
+    /// сколько текстур ещё распаковывается
+    pub tex_wait: usize,
+    /// текстуры, чей файл не распаковался: (номер, имя)
+    pub tex_bad: Vec<(usize, String)>,
+    /// номер сцены: текстура, начатая для прежней сцены, в новую не попадает
+    pub scene: u64,
     pub clear: bool,
     pub insts: Vec<f32>,
     pub frame: Frame,
@@ -65,7 +78,61 @@ pub struct Shared {
     pub tris: u64,
 }
 
-struct GpuPart { vao: glow::VertexArray, vbo: glow::Buffer, ebo: glow::Buffer, n: i32, env: Option<usize>, detail: Option<(usize, u32)>, decal: Option<(usize, u32)>, bump: Option<BumpData>, material_ambient: [f32; 3], emissive: [f32; 3], tex: Option<usize>, mode: u8, thr: u8, two: bool, col: [f32; 4], clamp: u32, kind: u8 }
+struct GpuPart { vao: glow::VertexArray, vbo: glow::Buffer, ebo: glow::Buffer, n: i32, env: Option<usize>, detail: Option<(usize, u32)>, decal: Option<(usize, u32)>, glow: Option<(usize, u32)>, bump: Option<BumpData>, material_ambient: [f32; 3], emissive: [f32; 3], tex: Option<usize>, mode: u8, thr: u8, two: bool, col: [f32; 4], clamp: u32, kind: u8 }
+
+/// столько распакованных текстур ждёт видеокарту, дальше распаковка приостанавливается
+const TEX_QUEUE: usize = 192 << 20;
+/// столько отправляется видеокарте за кадр
+const TEX_FRAME: usize = 48 << 20;
+
+impl Shared {
+    pub fn push_tex(&mut self, id: usize, t: TexData) { self.tex_bytes += t.rgba.len(); self.tex_new.push((id, t)); }
+    /// порция текстур для этого кадра, хотя бы одна
+    fn take_tex(&mut self) -> Vec<(usize, TexData)> {
+        let (mut n, mut size) = (0, 0);
+        for (_, t) in &self.tex_new { if n > 0 && size + t.rgba.len() > TEX_FRAME { break; } n += 1; size += t.rgba.len(); }
+        self.tex_bytes = self.tex_bytes.saturating_sub(size);
+        self.tex_new.drain(..n).collect()
+    }
+}
+
+struct TexJob { shared: std::sync::Weak<Mutex<Shared>>, scene: u64, id: usize, name: String, bytes: Vec<u8> }
+impl TexJob {
+    fn run(self) {
+        let current = |ready: bool| self.shared.upgrade().and_then(|s| s.lock().ok().map(|s| s.scene == self.scene && !(ready && s.tex_bytes > TEX_QUEUE)));
+        // сцену уже сменили: распаковывать незачем
+        if current(false) != Some(true) { return; }
+        let img = std::panic::catch_unwind(|| super::assets::decode_tex(&self.bytes)).ok().flatten();
+        while current(true) == Some(false) {
+            if current(false) != Some(true) { return; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Some(shared) = self.shared.upgrade() else { return };
+        let Ok(mut s) = shared.lock() else { return };
+        if s.scene != self.scene { return; }
+        s.tex_wait = s.tex_wait.saturating_sub(1);
+        match img { Some(t) => s.push_tex(self.id, TexData { w: t.w as u32, h: t.h as u32, rgba: t.rgba }), None => s.tex_bad.push((self.id, self.name)) }
+    }
+}
+
+/// распаковывает текстуру в фоне и отдаёт её видеокарте под этим номером; до того деталь рисуется без текстуры
+pub fn decode(shared: &Arc<Mutex<Shared>>, id: usize, name: String, bytes: Vec<u8>) {
+    static POOL: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<TexJob>>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TexJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 6) {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = match rx.lock() { Ok(rx) => rx.recv(), Err(_) => return };
+                match job { Ok(job) => job.run(), Err(_) => return }
+            });
+        }
+        Mutex::new(tx)
+    });
+    let scene = match shared.lock() { Ok(mut s) => { s.tex_wait += 1; s.scene } Err(_) => return };
+    if let Ok(tx) = pool.lock() { let _ = tx.send(TexJob { shared: Arc::downgrade(shared), scene, id, name, bytes }); }
+}
 
 pub struct GlRes {
     prog: glow::Program,
@@ -94,24 +161,33 @@ layout(location=9) in vec2 detail_uv;
 layout(location=10) in vec2 bump_uv;
 uniform mat4 vp; uniform int bb; uniform vec3 crt; uniform vec3 cup; uniform int ol; uniform vec2 ooff;
 layout(location=11) in vec2 decal_uv;
-out vec2 vdecal_uv;
+layout(location=12) in vec2 glow_uv;
+out vec2 vdecal_uv; out vec2 vglow_uv;
 out vec3 vn; out vec2 vuv; out vec2 vdetail_uv; out vec2 vbump_uv; out vec3 vc; out float hl; out vec3 vw; out float va; out vec3 vt;
 void main(){
   mat4 m = mat4(m0,m1,m2,m3);
   vec3 wp = (m * vec4(pos,1.0)).xyz;
-  if (bb != 0) { wp += (crt * nrm.x + cup * nrm.y) * nrm.z * length(m0.xyz); vn = -cross(crt, cup); }
+  if (bb == 1) { wp += (crt * nrm.x + cup * nrm.y) * nrm.z * length(m0.xyz); vn = -cross(crt, cup); }
+  else if (bb != 0) {
+    // узел, повёрнутый к камере: сдвиг вправо, вверх и к зрителю; bb == 3 — вокруг вертикали
+    vec3 r = crt; vec3 u = cup;
+    if (bb == 3) { u = normalize(m2.xyz); r = normalize(crt - u * dot(crt, u)); }
+    vec3 b = cross(r, u);
+    wp += (r * nrm.x + u * nrm.y + b * nrm.z) * length(m0.xyz); vn = b;
+  }
   else vn = mat3(m) * nrm;
   vw = wp;
   gl_Position = vp * vec4(wp, 1.0);
   if (ol == 1) {
     gl_Position.xy += ooff * gl_Position.w;
   }
-  vdecal_uv = decal_uv; vuv = uv; vdetail_uv = detail_uv; vbump_uv = bump_uv; vc = vcol.rgb; va = vcol.a; hl = tint.x; vt = tint.yzw;
+  vglow_uv = glow_uv; vdecal_uv = decal_uv; vuv = uv; vdetail_uv = detail_uv; vbump_uv = bump_uv; vc = vcol.rgb; va = vcol.a; hl = tint.x; vt = tint.yzw;
 }"#;
 
 const FS: &str = r#"#version 330 core
-in vec2 vdecal_uv;
+in vec2 vdecal_uv; in vec2 vglow_uv;
 uniform sampler2D decal_tex; uniform int has_decal;
+uniform sampler2D glow_tex; uniform int has_glow;
 in vec3 vn; in vec2 vuv; in vec2 vdetail_uv; in vec2 vbump_uv; in vec3 vc; in float hl; in vec3 vw; in float va; in vec3 vt;
 uniform int nl; uniform vec4 lpos[64]; uniform vec3 lcol[64];
 uniform sampler2D tex; uniform sampler2D envt; uniform int has_env; uniform int ol; uniform int fogon; uniform vec4 fogp; uniform vec3 fogc; uniform vec3 campos;
@@ -159,6 +235,8 @@ void main(){
   // Self-illumination sets a floor so Bright Light preserves the fixture's texture.
   vec3 ambient_color = material_ambient * (lm == 0 ? vec3(1.0) : clamp(lit, vec3(0.12), vec3(1.0)));
   vec3 c = unlit != 0 ? base : max(base * lit, albedo * max(emissive, ambient_color));
+  // светящийся слой не зависит от света
+  if (has_glow != 0) c += texture(glow_tex, vglow_uv).rgb;
   // подсветка слоя: цвет слоя с яркостью текстуры, как материал CSSE
   if (vt.x + vt.y + vt.z > 0.0) { float lum = dot(albedo * (use_vc != 0 ? vc : vec3(1.0)), vec3(0.3, 0.59, 0.11)); c = vt * (0.45 + 0.75 * lum) * (unlit != 0 ? vec3(1.0) : clamp(lit, vec3(0.6), vec3(1.3))); }
   // NiTextureEffect: RG displaces the sphere map and B masks its intensity.
@@ -173,7 +251,7 @@ void main(){
   if (fogon != 0) { float d = length(vw - campos); float f = clamp((d - fogp.x) / max(fogp.y - fogp.x, 1.0), 0.0, 1.0); c = mix(c, fogc, f * fogp.z); }
   float a = 1.0;
   if (mode == 3) a = va;
-  if (mode == 2 || mode == 6) a = (has_tex != 0 ? t.a : 1.0) * matcol.a;
+  if (mode == 2 || mode == 6) a = (has_tex != 0 ? t.a : 1.0) * matcol.a * (use_vc != 0 ? va : 1.0);
   o = vec4(c, a);
 }"#;
 
@@ -224,7 +302,7 @@ impl GlRes {
                 Err(err) => { gl.delete_program(prog); return Err(err); }
             };
             let mut u = HashMap::new();
-            for n in ["vp", "tex", "envt", "has_env", "has_tex", "detail_tex", "has_detail", "decal_tex", "has_decal", "emissive", "material_ambient", "bump_tex", "bump_luma", "bump_matrix", "mode", "thr", "matcol", "use_vc", "lm", "camfwd", "amb", "sunc", "sund", "nl", "bb", "unlit", "crt", "cup", "ol", "ooff", "fogon", "fogp", "fogc", "campos"] { u.insert(n, gl.get_uniform_location(prog, n)); }
+            for n in ["vp", "tex", "envt", "has_env", "has_tex", "detail_tex", "has_detail", "decal_tex", "has_decal", "glow_tex", "has_glow", "emissive", "material_ambient", "bump_tex", "bump_luma", "bump_matrix", "mode", "thr", "matcol", "use_vc", "lm", "camfwd", "amb", "sunc", "sund", "nl", "bb", "unlit", "crt", "cup", "ol", "ooff", "fogon", "fogp", "fogc", "campos"] { u.insert(n, gl.get_uniform_location(prog, n)); }
             let lu_vp = gl.get_uniform_location(lprog, "vp");
             let mut ss = vec![];
             let mut buffers = vec![];
@@ -285,14 +363,14 @@ impl GlRes {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of_f32(&p.verts), glow::STATIC_DRAW);
             let st = (VSTRIDE * 4) as i32;
-            for (loc, n, off) in [(0u32, 3, 0), (1, 3, 12), (2, 2, 24), (3, 4, 32), (9, 2, 48), (10, 2, 56), (11, 2, 64)] {
+            for (loc, n, off) in [(0u32, 3, 0), (1, 3, 12), (2, 2, 24), (3, 4, 32), (9, 2, 48), (10, 2, 56), (11, 2, 64), (12, 2, 72)] {
                 gl.enable_vertex_attrib_array(loc);
                 gl.vertex_attrib_pointer_f32(loc, n, glow::FLOAT, false, st, off);
             }
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes_of_u32(&p.idx), glow::STATIC_DRAW);
             gl.bind_vertex_array(None);
-            self.parts.insert(id, GpuPart { vao, vbo, ebo, n: p.idx.len() as i32, env: p.env, detail: p.detail, decal: p.decal, bump: p.bump, material_ambient: p.material_ambient, emissive: p.emissive, tex: p.tex, mode: p.mode, thr: p.thr, two: p.two, col: p.col, clamp: p.clamp, kind: p.kind });
+            self.parts.insert(id, GpuPart { vao, vbo, ebo, n: p.idx.len() as i32, env: p.env, detail: p.detail, decal: p.decal, glow: p.glow, bump: p.bump, material_ambient: p.material_ambient, emissive: p.emissive, tex: p.tex, mode: p.mode, thr: p.thr, two: p.two, col: p.col, clamp: p.clamp, kind: p.kind });
         }
     }
 
@@ -327,11 +405,12 @@ pub fn paint(shared: &Arc<Mutex<Shared>>, info: &eframe::egui::PaintCallbackInfo
         if sh.gl.is_none() && sh.err.is_none() {
             match GlRes::new(gl) { Ok(r) => sh.gl = Some(r), Err(e) => sh.err = Some(e) }
         }
+        let textures = sh.take_tex();
         let Some(res) = sh.gl.as_mut() else { return };
         if sh.clear { res.clear_all(gl); sh.clear = false; }
         for (id, p) in sh.parts_new.drain(..) { res.add_part(gl, id, p); }
         for id in sh.parts_remove.drain(..) { res.remove_part(gl, id); }
-        for (id, t) in sh.tex_new.drain(..) { res.add_tex(gl, id, t); }
+        for (id, t) in textures { res.add_tex(gl, id, t); }
 
         let c = info.clip_rect_in_pixels();
         // egui обрезает viewport по экрану, и сцена сжимается, когда окно частично за краем: ставим viewport по полному прямоугольнику окна
@@ -362,7 +441,7 @@ pub fn paint(shared: &Arc<Mutex<Shared>>, info: &eframe::egui::PaintCallbackInfo
             gl.use_program(Some(res.prog));
             let ul = |n: &str| res.u.get(n).and_then(|x| x.as_ref());
             gl.uniform_matrix_4_f32_slice(ul("vp"), false, &f.vp);
-            gl.uniform_1_i32(ul("tex"), 0); gl.uniform_1_i32(ul("envt"), 1); gl.uniform_1_i32(ul("detail_tex"), 2); gl.uniform_1_i32(ul("bump_tex"), 3); gl.uniform_1_i32(ul("decal_tex"), 4);
+            gl.uniform_1_i32(ul("tex"), 0); gl.uniform_1_i32(ul("envt"), 1); gl.uniform_1_i32(ul("detail_tex"), 2); gl.uniform_1_i32(ul("bump_tex"), 3); gl.uniform_1_i32(ul("decal_tex"), 4); gl.uniform_1_i32(ul("glow_tex"), 5);
             gl.uniform_1_i32(ul("lm"), if f.bright { 0 } else { 1 });
             gl.uniform_3_f32_slice(ul("camfwd"), &f.fwd);
             gl.uniform_3_f32_slice(ul("crt"), &f.right);
@@ -440,7 +519,7 @@ pub fn paint(shared: &Arc<Mutex<Shared>>, info: &eframe::egui::PaintCallbackInfo
                     gl.vertex_attrib_divisor(8, 1);
                     let tex = p.tex.and_then(|t| res.texs.get(&t).copied());
                     gl.uniform_1_i32(ul("has_tex"), tex.is_some() as i32);
-                    gl.uniform_1_i32(ul("bb"), (p.kind == KIND_BILL) as i32);
+                    gl.uniform_1_i32(ul("bb"), match p.kind { KIND_BILL => 1, KIND_FACE => 2, KIND_POLE => 3, _ => 0 });
                     gl.uniform_1_i32(ul("unlit"), (p.kind == KIND_BILL) as i32);
                     if let Some(t) = tex { gl.bind_texture(glow::TEXTURE_2D, Some(t)); gl.bind_sampler(0, Some(res.samplers[(p.clamp & 3) as usize])); }
                     let envt = if sel_pass { None } else { p.env.and_then(|t| res.texs.get(&t).copied()) };
@@ -473,6 +552,14 @@ pub fn paint(shared: &Arc<Mutex<Shared>>, info: &eframe::egui::PaintCallbackInfo
                         gl.bind_sampler(4, Some(res.samplers[(clamp & 3) as usize]));
                         gl.active_texture(glow::TEXTURE0);
                     }
+                    let glow = if coll { None } else { p.glow.and_then(|(id, clamp)| res.texs.get(&id).map(|&tex| (tex, clamp))) };
+                    gl.uniform_1_i32(ul("has_glow"), glow.is_some() as i32);
+                    if let Some((tex, clamp)) = glow {
+                        gl.active_texture(glow::TEXTURE5);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        gl.bind_sampler(5, Some(res.samplers[(clamp & 3) as usize]));
+                        gl.active_texture(glow::TEXTURE0);
+                    }
                     gl.uniform_3_f32_slice(ul("material_ambient"), if coll { &[0.0; 3] } else { &p.material_ambient });
                     gl.uniform_3_f32_slice(ul("emissive"), if coll { &[0.0; 3] } else { &p.emissive });
                     let mode = if p.kind == KIND_WATER { 2 } else { p.mode };
@@ -481,10 +568,13 @@ pub fn paint(shared: &Arc<Mutex<Shared>>, info: &eframe::egui::PaintCallbackInfo
                     gl.uniform_1_f32(ul("thr"), p.thr as f32);
                     let col = if coll { [0.3, 1.0, 0.5, 1.0] } else { p.col };
                     gl.uniform_4_f32_slice(ul("matcol"), &col);
-                    gl.uniform_1_i32(ul("use_vc"), (p.kind == KIND_MODEL || p.kind == KIND_LAND) as i32);
+                    gl.uniform_1_i32(ul("use_vc"), matches!(p.kind, KIND_MODEL | KIND_LAND | KIND_FACE | KIND_POLE) as i32);
                     if p.two || coll || p.kind == KIND_WATER { gl.disable(glow::CULL_FACE); } else { gl.enable(glow::CULL_FACE); }
                     if (f.wire || coll) && !sel_pass { gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE); }
+                    let dome = pass == 1 && f.domes.contains(&b.part);
+                    if dome { gl.enable(glow::DEPTH_CLAMP); }
                     gl.draw_elements_instanced(glow::TRIANGLES, p.n, glow::UNSIGNED_INT, 0, b.count as i32);
+                    if dome { gl.disable(glow::DEPTH_CLAMP); }
                     if (f.wire || coll) && !sel_pass { gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL); }
                     calls += 1;
                     tris += (p.n / 3) as u64 * b.count as u64;

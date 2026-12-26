@@ -26,6 +26,8 @@ pub enum EOp {
     Move(RefSrc, CellKey),
     /// положить в ячейку объект как есть, с его номером: (json объекта, владелец, номер, ячейка)
     AddRef { item: Value, owner: String, num: u32, cell: CellKey },
+    /// затопить ячейку: вода не ниже этой высоты
+    Water { cell: CellKey, height: f32 },
 }
 
 /// ячейка: интерьер по имени, экстерьер по сетке
@@ -118,7 +120,7 @@ impl App {
                 EOp::Item(_, k, ..) => Some(k.clone()),
                 EOp::Add { cell, .. } => Some(cell.clone()),
                 EOp::Dest(_, k, ..) => Some(k.clone()),
-                EOp::AddRef { cell, .. } => Some(cell.clone()),
+                EOp::AddRef { cell, .. } | EOp::Water { cell, .. } => Some(cell.clone()),
                 EOp::Move(..) => None,
             };
             let Some(key) = key else { continue };
@@ -159,6 +161,14 @@ impl App {
                         if let Some(o) = patch.as_object() { for (k, v) in o { refs[at][k] = v.clone(); } }
                     }
                     EOp::Dest(..) | EOp::Move(..) => {}
+                    EOp::Water { height, .. } => {
+                        let flags = super::widgets::gs(&v, "/data/flags");
+                        let old = v.get("water_height").and_then(Value::as_f64).unwrap_or(0.0);
+                        if !flags.contains("HAS_WATER") || old < *height as f64 {
+                            v["data"]["flags"] = json!(super::widgets::with_flag(&flags, "HAS_WATER", true));
+                            v["water_height"] = super::refform::nj(*height as f64);
+                        }
+                    }
                     EOp::AddRef { item, owner, num, .. } => {
                         let Some(want) = self.mast_for(a, owner) else { self.log((if super::i18n::is_ru() { format!("Мастер «{owner}» не указан в активном плагине") } else { format!("Master «{owner}» is not listed in the active plugin") })); continue };
                         if refs.iter().any(|it| it.get("mast_index").and_then(|x| x.as_u64()) == Some(want as u64) && it.get("refr_index").and_then(|x| x.as_u64()) == Some(*num as u64)) { continue; }

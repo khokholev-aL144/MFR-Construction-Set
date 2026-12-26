@@ -152,10 +152,13 @@ fn prefer_category(asset: &mut Asset, cat: &str) {
     }
 }
 
-struct Scan { records: Vec<Record>, assets: BTreeMap<Key, Asset>, aliases: BTreeMap<Key, Key>, issues: Vec<String> }
+/// `issues` — что не прочиталось и останется как есть; `found` — текстуры, найденные в другой папке мода,
+/// (строка отчёта), `direct` — их пути, если сам найденный файл переносить не нужно
+#[derive(Default)]
+struct Scan { records: Vec<Record>, assets: BTreeMap<Key, Asset>, aliases: BTreeMap<Key, Key>, issues: Vec<String>, found: Vec<String>, direct: BTreeMap<Key, String> }
 
-fn take_records(file: &PluginFile) -> Result<Scan, String> {
-    let mut out = Scan { records: vec![], assets: BTreeMap::new(), aliases: BTreeMap::new(), issues: vec![] };
+fn take_records(file: &PluginFile) -> Scan {
+    let mut out = Scan::default();
     for (i, rec) in file.recs.iter().enumerate() {
         if rec.deleted() || rec.hidden || rec.state == State::Deleted { continue; }
         let raw = file.raw(i);
@@ -171,7 +174,7 @@ fn take_records(file: &PluginFile) -> Result<Scan, String> {
             };
             let path = super::render::text(file.enc, data);
             if path.is_empty() { continue; }
-            let path = relative(&path)?;
+            let path = match relative(&path) { Ok(path) => path, Err(e) => { out.issues.push(format!("{}: {e}", rec.id)); continue; } };
             let prefix_len = KINDS[kind].len() + 1;
             let path = if path.get(..prefix_len).is_some_and(|s| s.ends_with('\\') && s[..s.len() - 1].eq_ignore_ascii_case(KINDS[kind])) {
                 path[prefix_len..].to_owned()
@@ -193,7 +196,7 @@ fn take_records(file: &PluginFile) -> Result<Scan, String> {
         record.fields.retain(|(_, _, key)| out.assets.contains_key(key));
     }
     out.records.retain(|record| !record.fields.is_empty());
-    Ok(out)
+    out
 }
 
 // Record exact byte ranges of external texture strings. Preserve the rest of the
@@ -282,6 +285,101 @@ fn read(assets: &mut Assets, kind: usize, rel: &str) -> Option<(String, Vec<u8>)
 fn prog(tx: &mpsc::Sender<Event>, stage: usize, n: usize, total: usize) {
     if n == 0 || n == total || n % 16 == 0 { let _ = tx.send(Event::Progress(stage, if n == total { 1.0 } else { n as f32 / total as f32 })); }
 }
+/// Все файлы текстур на диске по имени без расширения.
+fn texture_names(roots: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for root in roots {
+        let mut stack = vec![(root.join(KINDS[2]), String::new())];
+        while let Some((dir, rel)) = stack.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
+                let Ok(kind) = entry.file_type() else { continue };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = if rel.is_empty() { name.clone() } else { format!("{rel}\\{name}") };
+                if kind.is_dir() { stack.push((entry.path(), path)); }
+                else if let Some((stem, ext)) = name.rsplit_once('.') {
+                    if ["dds", "tga", "bmp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) { names.entry(stem.to_lowercase()).or_default().push(path); }
+                }
+            }
+        }
+    }
+    names
+}
+/// содержимое модели без путей текстур: у разложенной копии отличаются только они
+fn without_textures(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    for (p, len, _) in nif_fields(&bytes).ok()?.into_iter().rev() { bytes.drain(p..p + 4 + len); }
+    Some(bytes)
+}
+/// Прежние места файлов, которыми плагин уже пользуется из новых папок: то же имя (или имя без добавленного
+/// номера) и то же содержимое. Пути со своей папкой (Meshes\…), строчными буквами. Кто ещё ими пользуется, решает вызывающий.
+pub(super) fn former_files(root: &Path, plugin: &Path) -> Result<HashSet<String>, String> {
+    let file = PluginFile::open(&plugin.to_string_lossy(), None)?;
+    // всё, что лежит на диске: точный путь и список путей по имени
+    let mut disk: BTreeMap<Key, u64> = BTreeMap::new();
+    let mut names: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+    for (kind, dir) in KINDS.iter().enumerate() {
+        let base = root.join(dir);
+        super::rescleanup::walk(&base, |p, m| {
+            let rel = super::rescleanup::relative(&base, &p).to_lowercase();
+            names.entry((kind, rel.rsplit('\\').next().unwrap_or(&rel).to_owned())).or_default().push(rel.clone());
+            disk.insert((kind, rel), m.len());
+        }, &mut vec![]);
+    }
+    let read = |kind: usize, rel: &str| fs::read(root.join(KINDS[kind]).join(rel)).ok();
+    let find = |kind: usize, rel: &str| variants(kind, rel).map(|v| v.to_lowercase()).find(|v| disk.contains_key(&(kind, v.clone())));
+    let mut current: std::collections::BTreeSet<Key> = Default::default();
+    for (i, rec) in file.recs.iter().enumerate() {
+        if rec.deleted() || rec.state == State::Deleted { continue; }
+        for (tag, data) in super::render::subs(file.raw(i)) {
+            let Some(kind) = super::rescleanup::record_asset_kind(&rec.tag, &tag).filter(|&k| k < 3) else { continue };
+            let path = super::render::text(file.enc, data).replace('/', "\\").to_lowercase();
+            let prefix = format!("{}\\", KINDS[kind].to_lowercase());
+            let rel = path.strip_prefix(&prefix).unwrap_or(&path);
+            let parts = if kind == 0 { family(rel) } else { vec![rel.to_owned()] };
+            for rel in parts { if let Some(found) = find(kind, &rel) { current.insert((kind, found)); } }
+        }
+    }
+    let models: Vec<String> = current.iter().filter(|k| k.0 == 0 && k.1.ends_with(".nif")).map(|k| k.1.clone()).collect();
+    for model in models {
+        let Some(fields) = read(0, &model).and_then(|b| nif_fields(&b).ok()) else { continue };
+        for (_, _, path) in fields {
+            if let Some(found) = texture_rel(&path).ok().and_then(|rel| find(2, &rel)) { current.insert((2, found)); }
+        }
+    }
+    let mut out = HashSet::new();
+    for (kind, rel) in &current {
+        let name = rel.rsplit('\\').next().unwrap_or(rel);
+        // раскладка дописывает к занятому имени номер от 2: name.dds → name2.dds
+        let mut wanted = vec![name.to_owned()];
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            for cut in 1..=5 {
+                let Some((head, number)) = stem.len().checked_sub(cut).and_then(|at| stem.split_at_checked(at)) else { break };
+                if head.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { break; }
+                if !number.starts_with('0') && number != "1" { wanted.push(format!("{head}.{ext}")); }
+            }
+        }
+        let nif = name.ends_with(".nif");
+        let mut content = None;
+        for old in wanted.iter().filter_map(|n| names.get(&(*kind, n.clone()))).flatten() {
+            let key = (*kind, old.clone());
+            if current.contains(&key) || (!nif && disk.get(&key) != disk.get(&(*kind, rel.clone()))) { continue; }
+            let load = |rel: &str| read(*kind, rel).and_then(|b| if nif { without_textures(b) } else { Some(b) });
+            let mine = content.get_or_insert_with(|| load(rel));
+            if mine.is_some() && load(old) == *mine { out.insert(format!("{}\\{old}", KINDS[*kind].to_lowercase())); }
+        }
+    }
+    Ok(out)
+}
+/// Файл с тем же именем в той же папке мода (первая папка пути совпадает). Если подходят несколько
+/// одинаково близких, не угадываем.
+fn moved_texture(names: &BTreeMap<String, Vec<String>>, rel: &str) -> Option<String> {
+    let (dir, name) = rel.rsplit_once('\\')?;
+    let near = |path: &str| path.split('\\').zip(dir.split('\\')).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+    let list = names.get(&name.rsplit_once('.').map_or(name, |x| x.0).to_lowercase())?;
+    let best = list.iter().map(|p| near(p)).max().filter(|&n| n > 0)?;
+    let mut fit = list.iter().filter(|p| near(p) == best);
+    let first = fit.next()?;
+    fit.next().is_none().then(|| first.clone())
+}
 fn scan_more(root: PathBuf, mut scan: Scan, tx: &mpsc::Sender<Event>) -> Scan {
     let vanilla_set: HashSet<_> = vanilla_paths().lines().collect();
     let mut reader = Assets::new(root);
@@ -298,33 +396,45 @@ fn scan_more(root: PathBuf, mut scan: Scan, tx: &mpsc::Sender<Event>) -> Scan {
         resources.insert(key, asset);
     }
     prog(tx, 0, total, total);
-    let models: Vec<_> = resources.values().filter(|a| a.model).cloned().collect();
-    for (i, asset) in models.iter().enumerate() {
+    let models: Vec<_> = resources.iter().filter(|(_, a)| a.model).map(|(k, a)| (k.clone(), a.clone())).collect();
+    let mut names = None;
+    let mut moved: BTreeMap<Key, String> = BTreeMap::new();
+    for (i, (model_key, asset)) in models.iter().enumerate() {
         prog(tx, 1, i, models.len());
+        let mut textures = vec![];
+        let mut broken = false;
         for model in family(&asset.source).into_iter().filter(|name| name.to_ascii_lowercase().ends_with(".nif")) {
             let Some((_, bytes)) = read(&mut reader, 0, &model) else { continue };
             match nif_fields(&bytes) {
-                Ok(list) => for (_, _, path) in list {
-                    match texture_rel(&path) {
-                        Ok(rel) => {
-                            let special = special_category(b"MGEF", "", &rel, 2);
-                            if in_standard_folder(2, &rel, special) || vanilla(&vanilla_set, 2, &rel) { continue; }
-                            let category = special.unwrap_or(if asset.liquid { "q" } else { &asset.cat });
-                            let key = (2, rel.to_lowercase());
-                            if let Some(texture) = resources.get_mut(&key) {
-                                prefer_category(texture, category);
-                                continue;
-                            }
-                            if let Some((source, _)) = read(&mut reader, 2, &rel) {
-                                if vanilla(&vanilla_set, 2, &source) { continue; }
-                                resources.insert(key, Asset { source, cat: category.into(), model: false, liquid: false });
-                            } else { scan.issues.push(format!("{}: {path}", model)); }
-                        }
-                        Err(e) => scan.issues.push(format!("{model}: {e}")),
-                    }
-                },
-                Err(e) => scan.issues.push(format!("{model}: {e}")),
+                Ok(list) => textures.extend(list.into_iter().map(|(_, _, path)| (model.clone(), path))),
+                Err(e) => { scan.issues.push(format!("{model}: {e}")); broken = true; }
             }
+        }
+        // в такой модели нельзя поправить пути текстур: она остаётся на месте
+        if broken { resources.remove(model_key); continue; }
+        for (model, path) in textures {
+            let rel = match texture_rel(&path) { Ok(rel) => rel, Err(e) => { scan.issues.push(format!("{model}: {e}")); continue; } };
+            let special = special_category(b"MGEF", "", &rel, 2);
+            if in_standard_folder(2, &rel, special) || vanilla(&vanilla_set, 2, &rel) { continue; }
+            let category = special.unwrap_or(if asset.liquid { "q" } else { &asset.cat });
+            let key = (2, rel.to_lowercase());
+            if let Some(source) = moved.get(&key) { scan.found.push(format!("{model}: {path} -> Textures\\{source}")); }
+            if let Some(texture) = resources.get_mut(&key) {
+                prefer_category(texture, category);
+                continue;
+            }
+            if scan.direct.contains_key(&key) { continue; }
+            if let Some((source, _)) = read(&mut reader, 2, &rel) {
+                if vanilla(&vanilla_set, 2, &source) { continue; }
+                resources.insert(key, Asset { source, cat: category.into(), model: false, liquid: false });
+                continue;
+            }
+            let names = names.get_or_insert_with(|| texture_names(&reader.roots()));
+            let Some(source) = moved_texture(names, &rel) else { scan.issues.push(format!("{model}: {path}")); continue; };
+            scan.found.push(format!("{model}: {path} -> Textures\\{source}"));
+            moved.insert(key.clone(), source.clone());
+            if in_standard_folder(2, &source, special) || vanilla(&vanilla_set, 2, &source) { scan.direct.insert(key, source); }
+            else { resources.insert(key, Asset { source, cat: category.into(), model: false, liquid: false }); }
         }
     }
     prog(tx, 1, models.len(), models.len());
@@ -337,6 +447,8 @@ fn scan_more(root: PathBuf, mut scan: Scan, tx: &mpsc::Sender<Event>) -> Scan {
     }
     scan.issues.sort();
     scan.issues.dedup();
+    scan.found.sort();
+    scan.found.dedup();
     scan
 }
 
@@ -353,10 +465,11 @@ pub(super) fn family(path: &str) -> Vec<String> {
     result
 }
 #[derive(Clone)]
-struct Plan { paths: BTreeMap<Key, String>, aliases: BTreeMap<Key, Key>, rows: Vec<(Key, String)>, numbered: Vec<String>, errors: Vec<(Key, String)> }
+struct Plan { paths: BTreeMap<Key, String>, aliases: BTreeMap<Key, Key>, rows: Vec<(Key, String)>, numbered: Vec<(Key, String)>, reused: Vec<(Key, String)>, direct: BTreeMap<Key, String>, errors: Vec<(Key, String)> }
 fn plan(scan: &Scan, root: &Path, prefix: &str, names: &BTreeMap<Key, String>, enc: &'static encoding_rs::Encoding) -> Plan {
-    let mut out = Plan { paths: BTreeMap::new(), aliases: scan.aliases.clone(), rows: vec![], numbered: vec![], errors: vec![] };
+    let mut out = Plan { paths: BTreeMap::new(), aliases: scan.aliases.clone(), rows: vec![], numbered: vec![], reused: vec![], direct: scan.direct.clone(), errors: vec![] };
     let mut occupied = HashSet::new();
+    let mut planned: BTreeMap<(usize, String), String> = BTreeMap::new();
     let vanilla_set: HashSet<_> = vanilla_paths().lines().collect();
     // Index each actual destination directory once, including directories used only
     // for collision checks. A missing candidate should never scan its siblings.
@@ -401,9 +514,25 @@ fn plan(scan: &Scan, root: &Path, prefix: &str, names: &BTreeMap<Key, String>, e
                     (variants(key.0, to).any(|v|
                         vanilla(&vanilla_set, key.0, &v) || entries.contains(&v.rsplit('\\').next().unwrap().to_lowercase()) || archives.contains_archive(KINDS[key.0], &v))))
             });
-            if clashes { continue; }
+            if clashes {
+                // то же самое содержимое уже лежит (или ляжет) под этим именем: вторая копия не нужна
+                let same = key.0 != 0 && !vanilla(&vanilla_set, key.0, &target) && {
+                    let there = match planned.get(&(key.0, target.to_lowercase())) {
+                        Some(source) => archives.read(KINDS[key.0], source),
+                        None => assets::find_loose(&root.join(KINDS[key.0]), &target).and_then(|p| fs::read(p).ok()),
+                    };
+                    there.is_some() && there == archives.read(KINDS[key.0], &asset.source)
+                };
+                if !same { continue; }
+                out.reused.push((key.clone(), target.clone()));
+                out.rows.push((key.clone(), target.clone()));
+                out.paths.insert(key.clone(), target);
+                found = true;
+                break;
+            }
+            planned.insert((key.0, target.to_lowercase()), asset.source.clone());
             for p in target_family { for v in variants(key.0, &p) { occupied.insert((key.0, v.to_lowercase())); } }
-            if number > 1 { out.numbered.push(format!("{}\\{}", KINDS[key.0], target)); }
+            if number > 1 { out.numbered.push((key.clone(), target.clone())); }
             out.rows.push((key.clone(), target.clone()));
             out.paths.insert(key.clone(), target);
             found = true;
@@ -418,7 +547,7 @@ fn plan(scan: &Scan, root: &Path, prefix: &str, names: &BTreeMap<Key, String>, e
 
 impl Plan {
     fn destination(&self, key: &Key) -> Option<&String> {
-        self.paths.get(self.aliases.get(key).unwrap_or(key))
+        self.paths.get(self.aliases.get(key).unwrap_or(key)).or_else(|| self.direct.get(key))
     }
 }
 
@@ -444,7 +573,8 @@ pub(super) fn rewrite_nif(
 fn patch_nif(bytes: Vec<u8>, plan: &Plan) -> Result<Vec<u8>, String> {
     let fields = nif_fields(&bytes)?;
     rewrite_nif(bytes, fields, |path| {
-        let key = (2, texture_rel(path)?.to_lowercase());
+        let Ok(rel) = texture_rel(path) else { return Ok(None) };
+        let key = (2, rel.to_lowercase());
         let Some(new) = plan.destination(&key) else { return Ok(None) };
         if key.1 == new.to_lowercase() { return Ok(None); }
         let lower = path.to_ascii_lowercase();
@@ -498,6 +628,7 @@ fn apply(game: PathBuf, scan: &Scan, plan: &Plan, tx: &mpsc::Sender<Event>) -> R
     let total = plan.paths.len();
     for (i, (key, to)) in plan.paths.iter().enumerate() {
         prog(tx, 2, i, total);
+        if plan.reused.iter().any(|(k, _)| k == key) { continue; }
         let a = &scan.assets[key];
         let (froms, tos) = if a.model { (family(&a.source), family(to)) } else { (vec![a.source.clone()], vec![to.clone()]) };
         for (index, (from, to)) in froms.into_iter().zip(tos).enumerate() {
@@ -579,8 +710,8 @@ impl App {
                         if let Some((f, r)) = self.r3.cell { self.r3_load_cell(f, r); }
                         w.done = true;
                         w.msg = if super::i18n::is_ru() {
-                            format!("Создано файлов: {count}. Сохрани плагин, чтобы записать новые пути.")
-                        } else { format!("Files created: {count}. Save the plugin to write its updated paths.") };
+                            format!("Создано файлов: {count}. Сохрани плагин (Ctrl+S), затем нажми «Старые файлы», чтобы убрать их со старых мест.")
+                        } else { format!("Files created: {count}. Save the plugin (Ctrl+S), then click Old Files to clear the old locations.") };
                         self.log(w.msg.clone());
                     } else { w.msg = tr("Активный плагин изменился. Копии отменены.", "The active plugin changed. Copies rolled back.").into(); }
                 }
@@ -589,7 +720,7 @@ impl App {
             }
         }
         ui.heading(tr("Раскладка ресурсов", "Organize Resources"));
-        ui.label(tr("Разложи ресурсы из сторонних папок. Исходные файлы сохраняются.", "Organize resources from nonstandard folders. Original files are kept."));
+        ui.label(tr("Разложи ресурсы из сторонних папок: файлы копируются в новые, а старые потом уходят в резерв кнопкой «Старые файлы».", "Organize resources from nonstandard folders: files are copied to new ones, then Old Files moves the originals to backup."));
         ui.add_space(5.0);
         let idle = w.rx.is_none();
         let mut changed = false;
@@ -615,17 +746,13 @@ impl App {
         if !valid { ui.label(tr("Укажи имя каталога длиной от 1 до 4 символов.", "Enter a folder name of 1 to 4 characters.")); }
         if ui.add_enabled(idle && active.is_some(), egui::Button::new(tr("Проверить ресурсы", "Scan Resources"))).clicked() {
             let a = active.unwrap();
-            match take_records(&self.files[a]) {
-                Ok(scan) => {
-                    w.scan = None; w.plan = None; w.plan_rx = None; w.plan_after = None; w.result_tab = 0; w.msg.clear(); w.names.clear(); w.done = false; w.progress = [0.; 4];
-                    w.file = self.files[a].path.clone(); w.gen = self.gen;
-                    let game = self.assets.game.clone();
-                    let (tx, rx) = mpsc::channel();
-                    w.rx = Some(rx);
-                    std::thread::spawn(move || { let scan = scan_more(game, scan, &tx); let _ = tx.send(Event::Scanned(Arc::new(scan))); });
-                }
-                Err(e) => w.msg = e,
-            }
+            let scan = take_records(&self.files[a]);
+            w.scan = None; w.plan = None; w.plan_rx = None; w.plan_after = None; w.result_tab = 0; w.msg.clear(); w.names.clear(); w.done = false; w.progress = [0.; 4];
+            w.file = self.files[a].path.clone(); w.gen = self.gen;
+            let game = self.assets.game.clone();
+            let (tx, rx) = mpsc::channel();
+            w.rx = Some(rx);
+            std::thread::spawn(move || { let scan = scan_more(game, scan, &tx); let _ = tx.send(Event::Scanned(Arc::new(scan))); });
         }
         ui.group(|ui| {
             ui.set_width(ui.available_width());
@@ -683,12 +810,14 @@ impl App {
         if !w.msg.is_empty() { ui.label(&w.msg); }
         let mut rename = false;
         let count = w.plan.as_ref().map_or(0, |p| p.paths.len());
-        let errors = w.scan.as_ref().map_or(0, |s| s.issues.len()) + w.plan.as_ref().map_or(0, |p| p.errors.len());
-        let numbered = w.plan.as_ref().map_or(0, |p| p.numbered.len());
+        let errors = w.plan.as_ref().map_or(0, |p| p.errors.len());
+        let numbered = w.plan.as_ref().map_or(0, |p| p.numbered.len() + p.reused.len());
+        let notes = w.scan.as_ref().map_or(0, |s| s.issues.len() + s.found.len());
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut w.result_tab, 0, format!("{} ({count})", tr("План раскладки", "Planned paths")));
             ui.selectable_value(&mut w.result_tab, 1, format!("{} ({errors})", tr("Нужна правка", "Needs attention")));
             ui.selectable_value(&mut w.result_tab, 2, format!("{} ({numbered})", tr("Занятые имена", "Name collisions")));
+            ui.selectable_value(&mut w.result_tab, 3, format!("{} ({notes})", tr("Замечания", "Notes")));
         });
         ui.separator();
         super::widgets::report_panel(ui, |ui| {
@@ -720,10 +849,6 @@ impl App {
                     match w.result_tab {
                         1 => {
                             if errors == 0 && w.names.is_empty() { ui.label(tr("Ручные исправления не нужны.", "No changes needed.")); }
-                            if !scan.issues.is_empty() {
-                                ui.strong(tr("Не удалось прочитать ресурсы", "Resources that could not be read"));
-                                for issue in &scan.issues { ui.label(issue); }
-                            }
                             if let Some(plan) = &w.plan {
                                 for (key, _) in &plan.errors {
                                     w.names.entry(key.clone()).or_insert_with(|| scan.assets[key].source.rsplit('\\').next().unwrap().into());
@@ -744,9 +869,30 @@ impl App {
                         }
                         2 => {
                             if let Some(plan) = &w.plan {
-                                for name in &plan.numbered { ui.label(name); }
+                                let list = |ui: &mut Ui, rows: &[(Key, String)]| for ((k, from), to) in rows {
+                                    ui.label(format!("{0}\\{from}  →  {0}\\{to}", KINDS[*k]));
+                                };
+                                if !plan.numbered.is_empty() {
+                                    ui.strong(tr("Имя занято другим файлом: копия получит номер в конце имени. Ничего делать не нужно.", "The name belongs to a different file, so the copy gets a number at the end. No action needed."));
+                                    list(ui, &plan.numbered);
+                                }
+                                if !plan.reused.is_empty() {
+                                    ui.strong(tr("Точно такой же файл уже есть: вторая копия не создаётся, ссылки ведут на него.", "An identical file already exists: no second copy is made and references point to it."));
+                                    list(ui, &plan.reused);
+                                }
                             }
                             if numbered == 0 { ui.label(tr("Занятых имён нет.", "No name collisions.")); }
+                        }
+                        3 => {
+                            if notes == 0 { ui.label(tr("Замечаний нет.", "No notes.")); }
+                            if !scan.found.is_empty() {
+                                ui.strong(tr("Текстуры нет по пути из модели, но она есть в соседней папке. В копии модели путь будет исправлен.", "The texture is not at the path stored in the mesh but exists in a nearby folder. The path will be fixed in the copied mesh."));
+                                for line in &scan.found { ui.label(line); }
+                            }
+                            if !scan.issues.is_empty() {
+                                ui.strong(tr("Не найдено или не прочитано. Эти ссылки останутся как есть, остальное можно раскладывать.", "Missing or unreadable. These references stay as they are; everything else can be organized."));
+                                for issue in &scan.issues { ui.label(issue); }
+                            }
                         }
                         _ => {
                             if count == 0 {
@@ -768,11 +914,20 @@ impl App {
             // Keep the edit rows visible while typing; the Apply button stays disabled.
         }
         let stale = w.plan_after.is_some() || w.plan_rx.is_some();
-        let can_apply = idle && !stale && !w.done && valid && current.is_some() && w.scan.as_ref().is_some_and(|s| s.issues.is_empty())
-            && w.plan.as_ref().is_some_and(|p| p.errors.is_empty() && !p.paths.is_empty());
+        // почему «Применить» недоступна: причина видна рядом с кнопкой
+        let blocked: Option<String> = if !idle || (stale && w.scan.is_some()) { Some(tr("Подожди, идёт работа.", "Working, please wait.").into()) }
+            else if w.done { Some(tr("Раскладка применена.", "Layout applied.").into()) }
+            else if w.scan.is_none() { Some(tr("Сначала нажми «Проверить ресурсы».", "Click Scan Resources first.").into()) }
+            else if current.is_none() { Some(tr("Плагин изменился после проверки: нажми «Проверить ресурсы» ещё раз.", "The plugin changed after the scan: click Scan Resources again.").into()) }
+            else if !valid { Some(tr("Укажи имя своего каталога.", "Enter a custom folder name.").into()) }
+            else if errors > 0 { Some(if super::i18n::is_ru() { format!("Не подходят имена файлов: {errors}. Исправь их на вкладке «Нужна правка».") } else { format!("Unsuitable filenames: {errors}. Fix them on the Needs attention tab.") }) }
+            else if count == 0 { Some(tr("Раскладывать нечего.", "Nothing to organize.").into()) }
+            else { None };
+        let can_apply = blocked.is_none() && w.plan.is_some();
         let mut close = false;
+        let unsaved = self.has_unsaved();
         ui.horizontal(|ui| {
-            if ui.add_enabled(can_apply, egui::Button::new(tr("Применить раскладку", "Apply Layout"))).clicked() {
+            if ui.add_enabled(can_apply, egui::Button::new(tr("Применить раскладку", "Apply Layout"))).on_disabled_hover_text(blocked.as_deref().unwrap_or_default()).clicked() {
                 let scan = w.scan.take().unwrap();
                 let plan = w.plan.as_ref().unwrap().clone();
                 let game = self.assets.game.clone();
@@ -801,7 +956,14 @@ impl App {
                     };
                 }
             }
+            if ui.add_enabled(idle && active.is_some() && !unsaved, egui::Button::new(tr("Старые файлы", "Old Files")))
+                .on_hover_text(tr("Найти прежние места уже разложенных файлов и убрать их в резерв, если ими никто больше не пользуется", "Find the former locations of organized files and move them to backup if nothing else uses them"))
+                .on_disabled_hover_text(tr("Сначала сохрани плагин (Ctrl+S).", "Save the plugin first (Ctrl+S).")).clicked() {
+                let plugin = PathBuf::from(&self.files[active.unwrap()].path);
+                self.open_tool(super::ui::Kind::ResourceCleanup(Box::new(super::rescleanup::CleanupWin::after_layout(plugin))), "Old Files After Layout…", [960., 710.]);
+            }
             close = ui.add_enabled(idle, egui::Button::new(tr("Закрыть", "Close"))).clicked();
+            if let Some(why) = &blocked { ui.add(egui::Label::new(why).truncate()).on_hover_text(why); }
         });
         close
     }
@@ -813,17 +975,28 @@ fn plan_report(plugin: &str, prefix: &str, scan: &Scan, plan: &Plan) -> String {
     let dest = if prefix.is_empty() { tr("штатные папки", "standard folders").to_string() } else { format!("{prefix}\\") };
     s.push_str(&format!("{} {dest}\r\n{} {}\r\n\r\n", tr("Куда раскладывать:", "Destination:"), tr("Файлов к раскладке:", "Files to organize:"), plan.rows.len()));
     for ((k, from), to) in &plan.rows { s.push_str(&format!("{}\\{from}\t->\t{to}\r\n", KINDS[*k])); }
-    if !plan.errors.is_empty() || !scan.issues.is_empty() {
+    if !plan.errors.is_empty() {
         s.push_str(&format!("\r\n{}\r\n", tr("Нужна правка:", "Needs attention:")));
         for (key, err) in &plan.errors {
             let source = scan.assets.get(key).map_or("", |a| a.source.as_str());
             s.push_str(&format!("{}\\{source}\t{err}\r\n", KINDS[key.0]));
         }
-        for issue in &scan.issues { s.push_str(issue); s.push_str("\r\n"); }
     }
-    if !plan.numbered.is_empty() {
-        s.push_str(&format!("\r\n{}\r\n", tr("Занятые имена:", "Name collisions:")));
-        for name in &plan.numbered { s.push_str(name); s.push_str("\r\n"); }
+    for (title, rows) in [
+        (tr("Занятые имена (копия получит номер):", "Name collisions (the copy gets a number):"), &plan.numbered),
+        (tr("Такой же файл уже есть (копия не создаётся):", "Identical file exists (no copy is made):"), &plan.reused),
+    ] {
+        if rows.is_empty() { continue; }
+        s.push_str(&format!("\r\n{title}\r\n"));
+        for ((k, from), to) in rows { s.push_str(&format!("{0}\\{from}\t->\t{0}\\{to}\r\n", KINDS[*k])); }
+    }
+    for (title, lines) in [
+        (tr("Текстура найдена в другой папке, путь в копии модели будет исправлен:", "Texture found in another folder, the path will be fixed in the copied mesh:"), &scan.found),
+        (tr("Не найдено или не прочитано, останется как есть:", "Missing or unreadable, left as is:"), &scan.issues),
+    ] {
+        if lines.is_empty() { continue; }
+        s.push_str(&format!("\r\n{title}\r\n"));
+        for line in lines { s.push_str(line); s.push_str("\r\n"); }
     }
     s
 }
@@ -836,9 +1009,9 @@ mod tests {
 
     #[test]
     fn layout_plan_is_saved_as_text_before_applying() {
-        let mut scan = Scan { records: vec![], assets: BTreeMap::new(), aliases: BTreeMap::new(), issues: vec!["bad.nif: broken".into()] };
+        let mut scan = Scan { issues: vec!["bad.nif: broken".into()], ..Default::default() };
         let plan = Plan { paths: BTreeMap::new(), aliases: BTreeMap::new(), rows: vec![((0, "x\\hut.nif".into()), "Meshes\\MFR\\a\\hut.nif".into())],
-            numbered: vec!["hut_01.nif".into()], errors: vec![((1, "y\\big.tga".into()), "too long".into())] };
+            numbered: vec![((0, "x\\hut_0.nif".into()), "hut_01.nif".into())], reused: vec![], direct: BTreeMap::new(), errors: vec![((1, "y\\big.tga".into()), "too long".into())] };
         scan.assets.clear();
         let s = plan_report("Test Plugin.esp", "MFR", &scan, &plan);
         assert!(s.contains("Test Plugin.esp"));
@@ -894,14 +1067,14 @@ mod tests {
             rec(b"WEAP", [sub(b"NAME", b"vanilla\0"), sub(b"ITEX", vanilla_icon.as_bytes())].concat()),
         ].concat();
         let plugin = PluginFile::from_bytes("fixture.esp", esp, Some("windows-1251")).unwrap();
-        let scan = take_records(&plugin).unwrap();
+        let scan = take_records(&plugin);
         let (tx, _rx) = mpsc::channel();
         let scan = scan_more(temp.clone(), scan, &tx);
         assert!(scan.issues.is_empty(), "{:?}", scan.issues);
         assert_eq!(scan.assets.len(), 2);
         let planned = plan(&scan, &root, "ABCD", &BTreeMap::new(), encoding_rs::WINDOWS_1251);
         assert!(planned.errors.is_empty(), "{:?}", planned.errors);
-        assert_eq!(planned.numbered, [r"Meshes\ABCD\w\layout_axe3.nif", r"Textures\ABCD\w\layout_ore2.dds"]);
+        assert_eq!(planned.numbered.iter().map(|(_, to)| to.as_str()).collect::<Vec<_>>(), [r"ABCD\w\layout_axe3.nif", r"ABCD\w\layout_ore2.dds"]);
         let changes = record_changes(&scan, &planned, plugin.enc);
         assert_eq!(changes.len(), 1);
         let updated = super::super::render::subs(&changes[0].2);
@@ -933,7 +1106,7 @@ mod tests {
             sub(b"PTEX", b"misc\\layout_ore.tga\0"),
         ].concat()));
         let with_effect = PluginFile::from_bytes("texture-alias.esp", with_effect, Some("windows-1251")).unwrap();
-        let mut both = take_records(&with_effect).unwrap();
+        let mut both = take_records(&with_effect);
         both.assets.insert((0, misc.into()), Asset { cat: "m".into(), source: misc.into(), model: true, liquid: false });
         let both = scan_more(root.parent().unwrap().to_owned(), both, &tx);
         let together = plan(&both, &root, "ABCD", &BTreeMap::new(), plugin.enc);
@@ -945,6 +1118,75 @@ mod tests {
         let effect = changes.iter().find(|(_, old, _)| old.starts_with(b"MGEF")).unwrap();
         assert!(super::super::render::subs(&effect.2).contains(&(*b"PTEX", b"ABCD\\m\\layout_ore.dds\0")));
 
+    }
+
+    /// Нечитаемая модель и ненайденная текстура не держат остальную раскладку; одинаковые файлы не дублируются.
+    #[test]
+    fn layout_applies_around_unreadable_resources() {
+        let temp = std::env::temp_dir().join(format!("mfrcs-layout-skip-{}", std::process::id()));
+        struct Temp(PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _temp = Temp(temp.clone());
+        let root = temp.join("Data Files");
+        let put = |rel: &str, data: &[u8]| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        };
+        let mut nif = NiStream::new();
+        for path in [r"textures\modx\moved_a.dds", r"textures\modx\nowhere.dds", r"textures\modx\one\twin.dds", r"textures\modx\two\twin.dds", r"textures\modx\one\both.dds", r"textures\modx\two\both.dds"] {
+            let src = nif.insert(NiSourceTexture { source: TextureSource::External(path.into()), ..Default::default() });
+            nif.roots.push(src.cast::<NiObject>());
+        }
+        put(r"Meshes\modx\good.nif", &nif.save_bytes().unwrap());
+        put(r"Meshes\modx\bad.nif", b"not a mesh");
+        put(r"Textures\modx\sub\moved_a.dds", b"MOVED");
+        put(r"Textures\modx\one\twin.dds", b"TWIN");
+        put(r"Textures\modx\two\twin.dds", b"TWIN");
+        put(r"Textures\MFR\x\twin.dds", b"TWIN");
+        put(r"Textures\modx\one\both.dds", b"BOTH");
+        put(r"Textures\modx\two\both.dds", b"BOTH");
+        let sub = |tag: &[u8;4], data: &[u8]| [tag.as_slice(), &(data.len() as u32).to_le_bytes(), data].concat();
+        let rec = |tag: &[u8;4], data: Vec<u8>| [tag.as_slice(), &(data.len() as u32).to_le_bytes(), &[0;8], &data].concat();
+        let stat = |id: &[u8], model: &[u8]| rec(b"STAT", [sub(b"NAME", id), sub(b"MODL", model)].concat());
+        let esp = [rec(b"TES3", sub(b"HEDR", &[0;300])), stat(b"good\0", b"modx\\good.nif\0"), stat(b"bad\0", b"modx\\bad.nif\0"),
+            stat(b"gone\0", b"modx\\gone.nif\0"), stat(b"odd\0", b"modx\\..\\odd.nif\0")].concat();
+        let file = PluginFile::from_bytes("skip.esp", esp, Some("windows-1251")).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let scan = scan_more(temp.clone(), take_records(&file), &tx);
+        assert_eq!(scan.issues.len(), 4, "{:?}", scan.issues);
+        assert_eq!(scan.found.len(), 1, "{:?}", scan.found);
+        let planned = plan(&scan, &root, "MFR", &BTreeMap::new(), file.enc);
+        assert!(planned.errors.is_empty() && planned.numbered.is_empty(), "{:?} {:?}", planned.errors, planned.numbered);
+        assert_eq!(planned.reused.len(), 3, "{:?}", planned.reused);
+        let changes = record_changes(&scan, &planned, file.enc);
+        assert_eq!(changes.len(), 1);
+        let written = apply(temp, &scan, &planned, &tx).unwrap();
+        assert_eq!(written.0.len(), 3);
+        let fields = nif_fields(&fs::read(root.join(r"Meshes\MFR\x\good.nif")).unwrap()).unwrap();
+        let paths: Vec<_> = fields.iter().map(|(_, _, p)| p.as_str()).collect();
+        assert_eq!(paths, [r"Textures\MFR\x\moved_a.dds", r"textures\modx\nowhere.dds", r"Textures\MFR\x\twin.dds", r"Textures\MFR\x\twin.dds", r"Textures\MFR\x\both.dds", r"Textures\MFR\x\both.dds"]);
+        drop(written);
+        assert_eq!(fs::read(root.join(r"Textures\MFR\x\twin.dds")).unwrap(), b"TWIN");
+    }
+
+    /// Ручная проверка на настоящем плагине: MFRCS_TEST_GAME и MFRCS_TEST_PLUGIN (имя в Data Files).
+    #[test]
+    #[ignore = "requires a local plugin and assets"]
+    fn plans_local_plugin() {
+        let game = PathBuf::from(std::env::var_os("MFRCS_TEST_GAME").unwrap());
+        let root = game.join("Data Files");
+        let path = root.join(std::env::var_os("MFRCS_TEST_PLUGIN").unwrap());
+        let file = PluginFile::open(path.to_str().unwrap(), Some("windows-1251")).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let scan = scan_more(game.clone(), take_records(&file), &tx);
+        let planned = plan(&scan, &root, "MFR", &BTreeMap::new(), file.enc);
+        eprintln!("{}", plan_report("plugin", "MFR", &scan, &planned));
+        let written = apply(game, &scan, &planned, &tx).unwrap();
+        eprintln!("written {}, records {}", written.0.len(), record_changes(&scan, &planned, file.enc).len());
+        for p in &written.0 {
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nif")) { eprintln!("{} {:?}", p.display(), nif_fields(&fs::read(p).unwrap()).unwrap()); }
+        }
     }
 
     #[test]
@@ -999,7 +1241,7 @@ mod tests {
                 ].concat()));
             }
             let file = PluginFile::from_bytes("shared.esp", esp, Some("windows-1251")).unwrap();
-            let scan = take_records(&file).unwrap();
+            let scan = take_records(&file);
             let planned = plan(&scan, Path::new("nonexistent_shared_paths"), "MFR", &BTreeMap::new(), file.enc);
             assert_eq!(planned.rows.len(), 1);
             assert_eq!(planned.rows[0].1, r"MFR\d\shared.nif");
@@ -1021,7 +1263,7 @@ mod tests {
         let file = PluginFile::open(path.to_str().unwrap(), Some("windows-1251")).unwrap();
         let (tx, _rx) = mpsc::channel();
         let started = std::time::Instant::now();
-        let mut scan = scan_more(game, take_records(&file).unwrap(), &tx);
+        let mut scan = scan_more(game, take_records(&file), &tx);
         eprintln!("scan: {:?}, {} candidates, {} unresolved", started.elapsed(), scan.assets.len(), scan.issues.len());
         assert!(scan.issues.is_empty());
         let actual = plan(&scan, &root, "MFR", &BTreeMap::new(), file.enc);

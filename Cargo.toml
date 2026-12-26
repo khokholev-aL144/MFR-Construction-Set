@@ -1,6 +1,6 @@
 [package]
 name = "mfrcs"
-version = "3.7.4"
+version = "4.0.0"
 edition = "2021"
 
 [dependencies]
@@ -17,6 +17,27 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 name = "mfrcs"
 path = "src/lib.rs"
 
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.encoding_rs]
+opt-level = 3
+
 [profile.fast]
 inherits = "release"
 opt-level = 1
@@ -24,8 +45,10 @@ lto = false
 codegen-units = 16
 strip = false
 
+# "s" вместо 3: EXE меньше почти на треть, а генератор и рендер по замерам медленнее в пределах 5%.
+# Распаковка архивов и картинок остаётся на полной скорости
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
@@ -44,7 +67,7 @@ version = "0.27"
 [target.'cfg(windows)'.dependencies.eframe]
 version = "0.31"
 default-features = false
-features = ["glow", "default_fonts"]
+features = ["glow"]
 
 [target.'cfg(windows)'.dependencies.rfd]
 version = "0.15"
@@ -52,6 +75,7 @@ default-features = false
 
 [build-dependencies]
 embed-resource = "3"
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies.egui_extras]
 version = "0.31"
